@@ -66,6 +66,17 @@ def work(path):
     return out
 
 
+def work_decoding(path):
+    """'decoding' part of the dataset: clean renders with known payloads."""
+    global _D
+    if _D is None:
+        _D = dec_mod.make_decoders(NAMES, multi=True)
+    im = cv2.imread(path, cv2.IMREAD_GRAYSCALE)
+    truth = open(os.path.splitext(path)[0] + ".txt", "rb").read().decode("utf-8", "replace")
+    norm = lambda t: " ".join(t.replace("\r", "").split())
+    return {k: any(norm(x[0]) == norm(truth) for x in f(im)) for k, f in _D.items()}
+
+
 if __name__ == "__main__":
     root, outp = sys.argv[1], sys.argv[2]
     NAMES = sys.argv[3].split(",") if len(sys.argv) > 3 else None
@@ -91,3 +102,9 @@ if __name__ == "__main__":
     print(f"{'mean ms/img':20s} " + " ".join(f"{sum(r['res'][n]['ms'] for r in rows) / len(rows):14.1f}" for n in names))
     import statistics
     print(f"{'median ms/img':20s} " + " ".join(f"{statistics.median(r['res'][n]['ms'] for r in rows):14.1f}" for n in names))
+    dfiles = sorted(glob.glob(os.path.join(root, "decoding", "*.png")))
+    if dfiles:
+        with Pool(4) as pool:
+            drows = pool.map(work_decoding, dfiles)
+        print(f"{'decoding set (' + str(len(dfiles)) + ')':20s} " + " ".join(f"{sum(r[n] for r in drows):14d}" for n in names))
+        json.dump({"detection": rows, "decoding": drows}, open(outp, "w"))

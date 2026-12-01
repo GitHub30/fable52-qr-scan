@@ -803,16 +803,15 @@ bool decodeDirect(const std::vector<float>& z, const VersionInfo& vi, Result& re
     return decodeSoft(soft, vi, true, res);
 }
 
-int g_iters = 0;
 // Deconvolve the darkness z with blur widths around `sigma` and decode.
 bool decodeDeblur(const std::vector<float>& z, const VersionInfo& vi, float sigma, int tries, Result& res) {
-    if (!g_iters) g_iters = getenv("FQR_ITERS") ? atoi(getenv("FQR_ITERS")) : 60;
+    const int iters = 60;
     const float delta[3] = {0.0f, 0.1f, -0.1f};
     std::vector<float> x, soft(z.size());
     for (int t = 0; t < tries && t < 3; t++) {
         float sg = sigma + delta[t];
         if (sg < 0.3f) continue;
-        deconvolve(z.data(), vi, sg, g_iters, x);
+        deconvolve(z.data(), vi, sg, iters, x);
         for (size_t k = 0; k < x.size(); k++) soft[k] = x[k] - 0.5f;
         if (decodeSoft(soft, vi, false, res)) return true;
     }
@@ -983,26 +982,45 @@ bool tryTriple(Ctx& c, const std::vector<Finder>& fs, std::vector<FitEntry>& fit
     P2 cen[3], au[3], av[3];
     float minFit = 1;
     for (int i = 0; i < 3; i++) {
+        // A converged fit does not depend on the orientation it was started
+        // from, so good fits are shared between triples; poor ones are retried
+        // from at most two start orientations.
         const FitEntry* hit = nullptr;
-        for (const FitEntry& e : fits)
-            if (e.finder == idx[i] && e.bin == bin) { hit = &e; break; }
+        const FitEntry* bestE = nullptr;
+        int nEntries = 0;
+        for (const FitEntry& e : fits) {
+            if (e.finder != idx[i]) continue;
+            nEntries++;
+            if (!bestE || e.score > bestE->score) bestE = &e;
+            if (e.bin == bin) hit = &e;
+        }
+        if (bestE && (bestE->score >= 0.6f || nEntries >= 3)) hit = bestE;
         if (!hit) {
-            // blob detections carry only a coarse scale: try several
-            static const float one[1] = {1.0f}, many[4] = {1.0f, 1.5f, 2.2f, 0.7f};
-            const float* sc = blob ? many : one;
-            FitEntry e;
-            e.score = -1;
-            for (int k = 0; k < (blob ? 4 : 1); k++) {
+            auto start = [&](float scale) {
                 FitEntry t;
                 t.finder = idx[i]; t.bin = bin;
                 t.c = P2{fs[idx[i]].x, fs[idx[i]].y};
-                float fm = fs[idx[i]].ms * sc[k] * std::max(std::fabs(ux), std::fabs(uy)) / du;
+                float fm = fs[idx[i]].ms * scale * std::max(std::fabs(ux), std::fabs(uy)) / du;
                 t.au = P2{ux / du * fm, uy / du * fm};
                 t.av = P2{-t.au.y, t.au.x};
                 if (ux * vy - uy * vx < 0) t.av = P2{-t.av.x, -t.av.y};
-                t.score = fitFinder(im, t.c, t.au, t.av, blob);
-                if (t.score > e.score) e = t;
-                if (e.score > 0.7f) break;
+                t.score = 0;
+                return t;
+            };
+            FitEntry e;
+            if (!blob) {
+                e = start(1.0f);
+                e.score = fitFinder(im, e.c, e.au, e.av);
+            } else {
+                // blob detections carry only a coarse scale: fit from several
+                static const float scales[4] = {1.0f, 1.5f, 2.2f, 0.7f};
+                e.score = -1;
+                for (int k = 0; k < 4; k++) {
+                    FitEntry t = start(scales[k]);
+                    t.score = fitFinder(im, t.c, t.au, t.av, true);
+                    if (t.score > e.score) e = t;
+                    if (e.score > 0.7f) break;
+                }
             }
             fits.push_back(e);
             hit = &fits.back();
@@ -1016,7 +1034,7 @@ bool tryTriple(Ctx& c, const std::vector<Finder>& fs, std::vector<FitEntry>& fit
         au[i] = a; av[i] = b;
         minFit = std::min(minFit, hit->score);
     }
-    if (minFit < 0.5f) {
+    if (minFit < (blob ? 0.4f : 0.5f)) {
         TRACE(" triple (%.1f,%.1f)(%.1f,%.1f)(%.1f,%.1f) rejected: fit %.2f\n", tl.x, tl.y, tr.x, tr.y, bl.x, bl.y, minFit);
         return false;
     }
@@ -1276,8 +1294,7 @@ void scanImpl(const Img& im, const Options& opt, std::vector<Result>& results,
     if (opt.effort <= 1) return;
     int bb = b;  // heavy blur: blob detector (on at most ~0.7 MP)
     while (bb + 1 < nl && pixels(bb) > 7e5) bb++;
-    for (int k = nl - 1; k >= bb; k--)
-        if (scanAt(c, lv[k], 1.0f / (1 << k), -1, results) || done()) return;
+    if (scanAt(c, lv[bb], 1.0f / (1 << bb), -1, results) || done()) return;
     boxBlur3(lv[b], blur);  // sensor noise
     if (scanAt(c, blur.img(), bs, 0, results) || done()) return;
     if (scanAt(c, lv[b], bs, 12, results) || done()) return;
