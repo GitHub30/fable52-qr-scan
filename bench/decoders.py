@@ -71,6 +71,92 @@ def _qrscan(libpath, effort, max_symbols):
     return f
 
 
+class _NeonOpt(__import__("ctypes").Structure):
+    _fields_ = [("mode", __import__("ctypes").c_int), ("max_codes", __import__("ctypes").c_int),
+                ("try_inverted", __import__("ctypes").c_int), ("try_harder_soft_rs", __import__("ctypes").c_int),
+                ("enable_deconvolution", __import__("ctypes").c_int)]
+
+
+def _neon_lib(libpath):
+    """libneonqr (github.com/GitHub30/gemini4-neon-qr-scan) through its C API."""
+    import ctypes as C
+
+    class Res(C.Structure):
+        _fields_ = [("text", C.c_void_p), ("text_len", C.c_size_t), ("raw_bytes", C.c_void_p),
+                    ("raw_len", C.c_size_t), ("version", C.c_int), ("ec_level", C.c_int), ("mask_pattern", C.c_int),
+                    ("corners", C.c_float * 8), ("module_size_px", C.c_float), ("confidence", C.c_float),
+                    ("rs_errors_corrected", C.c_int), ("rs_erasures_corrected", C.c_int), ("frames_used", C.c_int),
+                    ("decode_time_ms", C.c_double), ("pipeline_stage", C.c_char * 64)]
+
+    class ResList(C.Structure):
+        _fields_ = [("items", C.POINTER(Res)), ("count", C.c_size_t)]
+
+    lib = C.CDLL(libpath)
+    lib.neonqr_default_options.restype = _NeonOpt
+    lib.neonqr_scanner_create.restype = C.c_void_p
+    lib.neonqr_scanner_scan.argtypes = [C.c_void_p, C.c_void_p, C.c_int, C.c_int, C.c_int, C.c_int,
+                                        C.POINTER(_NeonOpt), C.POINTER(ResList)]
+    lib.neonqr_multiframe_create.restype = C.c_void_p
+    lib.neonqr_multiframe_create.argtypes = [C.c_int]
+    lib.neonqr_multiframe_destroy.argtypes = [C.c_void_p]
+    lib.neonqr_multiframe_push.argtypes = lib.neonqr_scanner_scan.argtypes
+    lib.neonqr_result_list_free.argtypes = [C.POINTER(ResList)]
+
+    def collect(rl):
+        out = []
+        for i in range(rl.count):
+            x = rl.items[i]
+            raw = C.string_at(x.raw_bytes, x.raw_len) if x.raw_len else C.string_at(x.text, x.text_len)
+            out.append((_text(raw), *_c(list(x.corners))))
+        lib.neonqr_result_list_free(C.byref(rl))
+        return out
+    return lib, ResList, collect
+
+
+def _neonqr(libpath, mode, max_codes):
+    """Library defaults (inverted symbols, soft RS, deconvolution on); only mode and max_codes are set."""
+    import ctypes as C
+    lib, ResList, collect = _neon_lib(libpath)
+    opt = lib.neonqr_default_options()
+    opt.mode = mode
+    opt.max_codes = max_codes
+    sc = lib.neonqr_scanner_create()
+
+    def f(im):
+        a = np.ascontiguousarray(im)
+        h, w = a.shape
+        rl = ResList()
+        lib.neonqr_scanner_scan(sc, a.ctypes.data, w, h, a.strides[0], 0, C.byref(opt), C.byref(rl))
+        return collect(rl)
+    return f
+
+
+class NeonMultiFrame:
+    """neonqr MultiFrameScanner (Robust mode, as in its own benchmark)."""
+
+    def __init__(self, libpath, mode=2, history=16):
+        import ctypes as C
+        self._C = C
+        self.lib, self.ResList, self.collect = _neon_lib(libpath)
+        self.opt = self.lib.neonqr_default_options()
+        self.opt.mode = mode
+        self.opt.max_codes = 1
+        self.h = self.lib.neonqr_multiframe_create(history)
+
+    def feed(self, im):
+        a = np.ascontiguousarray(im)
+        h, w = a.shape
+        rl = self.ResList()
+        self.lib.neonqr_multiframe_push(self.h, a.ctypes.data, w, h, a.strides[0], 0, self._C.byref(self.opt),
+                                        self._C.byref(rl))
+        return self.collect(rl)
+
+    def __del__(self):
+        if getattr(self, "h", None):
+            self.lib.neonqr_multiframe_destroy(self.h)
+            self.h = None
+
+
 def make_decoders(names=None, multi=False):
     """Decoders return a list of (text, centre_x, centre_y)."""
     dec = {}
@@ -129,6 +215,11 @@ def make_decoders(names=None, multi=False):
     if qlib and os.path.exists(qlib):
         for nm, eff in (("qrscan", 1), ("qrscan-fast", 0), ("qrscan-thorough", 2)):
             dec[nm] = _qrscan(qlib, eff, 0 if multi else 1)
+
+    nlib = os.environ.get("NEONQR_LIB", "")
+    if nlib and os.path.exists(nlib):
+        for nm, mode in (("neonqr", 1), ("neonqr-fast", 0), ("neonqr-robust", 2)):
+            dec[nm] = _neonqr(nlib, mode, 0 if multi else 1)
 
     if not names and os.environ.get("BENCH_DECODERS"):
         names = os.environ["BENCH_DECODERS"].split(",")

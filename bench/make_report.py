@@ -5,8 +5,8 @@ usage: make_report.py RESULT_DIR > tables.md
 import json, os, statistics, sys
 
 d = sys.argv[1]
-ORDER = ["fqr", "fqr-fast", "qrscan-thorough", "qrscan", "qrscan-fast", "zxing-cpp", "zxing-cpp+denoise", "zbar",
-         "opencv", "opencv-aruco", "wechat"]
+ORDER = ["fqr", "fqr-fast", "neonqr-robust", "neonqr", "neonqr-fast", "qrscan-thorough", "qrscan", "qrscan-fast",
+         "zxing-cpp", "zxing-cpp+denoise", "zbar", "opencv", "opencv-aruco", "wechat"]
 
 
 def cols(names):

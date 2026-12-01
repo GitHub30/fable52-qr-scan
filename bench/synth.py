@@ -23,13 +23,19 @@ def qr_matrix(text, error="M", version=None):
 
 def render(matrix, module_px, canvas=(240, 240), blur=0.0, noise=0.0, rotation=0.0,
            tilt=0.0, contrast=1.0, gradient=0.0, offset=(0.0, 0.0), jpeg=0, seed=0,
-           bg=None, ss=4):
+           bg=None, ss=4, motion=0.0, motion_angle=None, shadow=0.0, glare=0.0, invert=False,
+           saltpepper=0.0):
     """Render a degraded view.
 
     module_px : module size in output pixels
     blur      : Gaussian optical blur sigma in output pixels
     noise     : Gaussian sensor noise sigma (grey levels)
     tilt      : perspective strength (0..~0.4)
+    motion    : linear motion blur length in output pixels (direction motion_angle, random if None)
+    shadow    : strength (0..1) of a hard-edged shadow covering part of the symbol
+    glare     : strength (0..1) of a bright spot on the symbol
+    invert    : light-on-dark symbol
+    saltpepper: fraction of pixels replaced by black or white
     """
     rs = np.random.RandomState(seed)
     n = matrix.shape[0]
@@ -60,7 +66,17 @@ def render(matrix, module_px, canvas=(240, 240), blur=0.0, noise=0.0, rotation=0
                               borderMode=cv2.BORDER_CONSTANT, borderValue=float(bgv)).astype(np.float32)
     if blur > 0:
         big = cv2.GaussianBlur(big, (0, 0), blur * ss)
+    if motion > 0:
+        ang = rs.uniform(0, 180) if motion_angle is None else motion_angle
+        L = max(1, int(round(motion * ss)))
+        k = np.zeros((2 * L + 1, 2 * L + 1), np.float32)
+        ca, sa = np.cos(np.deg2rad(ang)), np.sin(np.deg2rad(ang))
+        for t in np.linspace(-L / 2.0, L / 2.0, 4 * L + 1):
+            k[int(round(L + t * sa)), int(round(L + t * ca))] += 1
+        big = cv2.filter2D(big, -1, k / k.sum(), borderType=cv2.BORDER_REPLICATE)
     img = cv2.resize(big, (W, H), interpolation=cv2.INTER_AREA)
+    if invert:
+        img = 255.0 - img
     if contrast != 1.0:
         img = 128 + (img - 128) * contrast
     if gradient:
@@ -68,8 +84,22 @@ def render(matrix, module_px, canvas=(240, 240), blur=0.0, noise=0.0, rotation=0
         yy, xx = np.mgrid[0:H, 0:W]
         g = ((xx - W / 2) * np.cos(ang) + (yy - H / 2) * np.sin(ang)) / max(W, H)
         img = img * (1 + gradient * g)
+    if shadow > 0:      # hard-edged shadow through the symbol
+        ang = rs.uniform(0, 2 * np.pi)
+        off = rs.uniform(-0.25, 0.25) * side * s
+        yy, xx = np.mgrid[0:H, 0:W]
+        d = (xx - cx) * np.cos(ang) + (yy - cy) * np.sin(ang) - off
+        img = img * (1 - shadow / (1 + np.exp(-d / 1.5)))
+    if glare > 0:       # bright spot
+        gx, gy = cx + rs.uniform(-0.3, 0.3) * side * s, cy + rs.uniform(-0.3, 0.3) * side * s
+        yy, xx = np.mgrid[0:H, 0:W]
+        rad = 0.22 * side * s
+        img = img + glare * 255.0 * np.exp(-((xx - gx) ** 2 + (yy - gy) ** 2) / (2 * rad * rad))
     if noise > 0:
         img = img + rs.normal(0, noise, img.shape)
+    if saltpepper > 0:
+        m = rs.uniform(0, 1, img.shape)
+        img = np.where(m < saltpepper / 2, 0.0, np.where(m > 1 - saltpepper / 2, 255.0, img))
     img = np.clip(img, 0, 255).astype(np.uint8)
     if jpeg:
         ok, enc = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, int(jpeg)])
@@ -78,7 +108,7 @@ def render(matrix, module_px, canvas=(240, 240), blur=0.0, noise=0.0, rotation=0
 
 
 def make_case(seed, module_px, blur=0.0, noise=0.0, tilt=0.0, error="M", version=None,
-              canvas=None, contrast=1.0, gradient=0.0, jpeg=0, payload=None, frames=1, jitter=0.0):
+              canvas=None, contrast=1.0, gradient=0.0, jpeg=0, payload=None, frames=1, jitter=0.0, **extra):
     """One random test case (text, [images])."""
     rnd = random.Random(seed)
     text = payload or random_payload(rnd)
@@ -95,6 +125,6 @@ def make_case(seed, module_px, blur=0.0, noise=0.0, tilt=0.0, error="M", version
         off = (base[0] + rnd.uniform(-jitter, jitter), base[1] + rnd.uniform(-jitter, jitter))
         r = rot + rnd.uniform(-jitter, jitter) * 0.5
         img, _ = render(m, module_px, canvas, blur, noise, r, tilt, contrast, gradient, off, jpeg,
-                        seed=seed * 1000 + f, bg=bg)
+                        seed=seed * 1000 + f, bg=bg, **extra)
         imgs.append(img)
     return text, ver, imgs
