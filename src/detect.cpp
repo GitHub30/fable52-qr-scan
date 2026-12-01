@@ -264,4 +264,88 @@ void findFinders(const uint8_t* bin, int w, int h, std::vector<Finder>& out) {
         out.push_back({(float)(a.x / a.n), (float)(a.y / a.n), (float)(a.ms / a.n), a.hits});
 }
 
+// Blob based finder detector for heavily blurred images, where the 1:1:3:1:1
+// run pattern no longer survives binarization. A finder still shows up as a
+// dark 3x3-module core inside a lighter 9x9-module neighbourhood; the
+// centre/surround contrast is evaluated with box filters at several module
+// sizes and the strongest local maxima are returned.
+void findFindersBlob(const Img& im, std::vector<Finder>& out) {
+    out.clear();
+    const int w = im.w, h = im.h;
+    if (w < 24 || h < 24) return;
+    std::vector<uint32_t> integ((size_t)(w + 1) * (h + 1), 0);
+    uint32_t hist[256] = {0};
+    for (int y = 0; y < h; y++) {
+        const uint8_t* p = im.d + (size_t)y * im.stride;
+        uint32_t* cur = integ.data() + (size_t)(y + 1) * (w + 1);
+        const uint32_t* prev = cur - (w + 1);
+        uint32_t row = 0;
+        for (int x = 0; x < w; x++) {
+            row += p[x];
+            cur[x + 1] = prev[x + 1] + row;
+            hist[p[x]]++;
+        }
+    }
+    // robust global contrast
+    uint32_t total = (uint32_t)w * h, accu = 0;
+    int p5 = 0, p95 = 255;
+    for (int i = 0; i < 256; i++) {
+        accu += hist[i];
+        if (accu < total / 20) p5 = i;
+        if (accu < total - total / 20) p95 = i;
+    }
+    const float contrast = std::max(16.0f, (float)(p95 - p5));
+    auto boxSum = [&](int x0, int y0, int x1, int y1, int& area) {
+        x0 = std::max(0, x0); y0 = std::max(0, y0);
+        x1 = std::min(w, x1); y1 = std::min(h, y1);
+        area = (x1 - x0) * (y1 - y0);
+        const uint32_t* a = integ.data() + (size_t)y0 * (w + 1);
+        const uint32_t* b = integ.data() + (size_t)y1 * (w + 1);
+        return (float)(b[x1] - b[x0] - a[x1] + a[x0]);
+    };
+    struct Peak { float x, y, s, r; };
+    std::vector<Peak> peaks;
+    std::vector<float> R;
+    for (float s = 1.4f; s * 9 < std::min(w, h) && s <= 12.0f; s *= 1.3f) {
+        const int step = std::max(1, (int)(s / 1.6f));
+        const int gw = w / step, gh = h / step;
+        const int rc = std::max(1, (int)std::lround(1.5f * s)), ro = (int)std::lround(4.5f * s);
+        R.assign((size_t)gw * gh, -1e9f);
+        for (int gy = 0; gy < gh; gy++)
+            for (int gx = 0; gx < gw; gx++) {
+                int x = gx * step + step / 2, y = gy * step + step / 2;
+                int ac, ao;
+                float cs = boxSum(x - rc, y - rc, x + rc + 1, y + rc + 1, ac);
+                float os = boxSum(x - ro, y - ro, x + ro + 1, y + ro + 1, ao);
+                if (ao - ac < ac * 4) continue;  // mostly outside the image
+                R[(size_t)gy * gw + gx] = (os - cs) / (ao - ac) - cs / ac;
+            }
+        const int nr = std::max(1, (int)std::ceil(3.0f * s / step));
+        const float thr = 0.25f * contrast;
+        for (int gy = 0; gy < gh; gy++)
+            for (int gx = 0; gx < gw; gx++) {
+                float r = R[(size_t)gy * gw + gx];
+                if (r < thr) continue;
+                bool isMax = true;
+                for (int j = std::max(0, gy - nr); j <= std::min(gh - 1, gy + nr) && isMax; j++)
+                    for (int i = std::max(0, gx - nr); i <= std::min(gw - 1, gx + nr); i++)
+                        if (R[(size_t)j * gw + i] > r) { isMax = false; break; }
+                if (isMax) peaks.push_back({gx * step + step / 2 + 0.5f, gy * step + step / 2 + 0.5f, s, r});
+            }
+    }
+    std::sort(peaks.begin(), peaks.end(), [](const Peak& a, const Peak& b) { return a.r > b.r; });
+    std::vector<Peak> kept;
+    for (const Peak& p : peaks) {
+        bool dup = false;
+        for (const Peak& k : kept)
+            if (std::fabs(p.x - k.x) < 3 * std::max(p.s, k.s) && std::fabs(p.y - k.y) < 3 * std::max(p.s, k.s)) {
+                dup = true;
+                break;
+            }
+        if (!dup) kept.push_back(p);
+        if (kept.size() >= 20) break;
+    }
+    for (const Peak& p : kept) out.push_back({p.x, p.y, p.s, (int)std::ceil(3 * p.s)});
+}
+
 } // namespace fqr

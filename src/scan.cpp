@@ -831,7 +831,7 @@ struct FitEntry { int finder, bin; P2 c, au, av; float score; };
 // Decode attempt for a finder triple (indices a = top-left, b = top-right,
 // c = bottom-left into fs).
 bool tryTriple(Ctx& c, const std::vector<Finder>& fs, std::vector<FitEntry>& fits, int ia, int ib, int ic,
-               Result& res) {
+               bool blob, Result& res) {
     const Img& im = c.im;
     P2 tl{fs[ia].x, fs[ia].y}, tr{fs[ib].x, fs[ib].y}, bl{fs[ic].x, fs[ic].y};
     float ms = (fs[ia].ms + fs[ib].ms + fs[ic].ms) / 3;
@@ -841,7 +841,7 @@ bool tryTriple(Ctx& c, const std::vector<Finder>& fs, std::vector<FitEntry>& fit
     float m = ms * std::max(std::fabs(ux), std::fabs(uy)) / du;
     int hint = 0;
     // Stage A: cheapest possible attempt (parallelogram, nominal version).
-    {
+    if (!blob) {
         int vA = (int)std::lround((0.5f * (du + dv) / m + 7 - 17) / 4);
         vA = std::min(40, std::max(1, vA));
         P2 para{tr.x + bl.x - tl.x, tr.y + bl.y - tl.y};
@@ -859,14 +859,23 @@ bool tryTriple(Ctx& c, const std::vector<Finder>& fs, std::vector<FitEntry>& fit
         for (const FitEntry& e : fits)
             if (e.finder == idx[i] && e.bin == bin) { hit = &e; break; }
         if (!hit) {
+            // blob detections carry only a coarse scale: try several
+            static const float one[1] = {1.0f}, many[4] = {1.0f, 1.5f, 2.2f, 0.7f};
+            const float* sc = blob ? many : one;
             FitEntry e;
-            e.finder = idx[i]; e.bin = bin;
-            e.c = P2{fs[idx[i]].x, fs[idx[i]].y};
-            float fm = fs[idx[i]].ms * std::max(std::fabs(ux), std::fabs(uy)) / du;
-            e.au = P2{ux / du * fm, uy / du * fm};
-            e.av = P2{-e.au.y, e.au.x};
-            if (ux * vy - uy * vx < 0) e.av = P2{-e.av.x, -e.av.y};
-            e.score = fitFinder(im, e.c, e.au, e.av);
+            e.score = -1;
+            for (int k = 0; k < (blob ? 4 : 1); k++) {
+                FitEntry t;
+                t.finder = idx[i]; t.bin = bin;
+                t.c = P2{fs[idx[i]].x, fs[idx[i]].y};
+                float fm = fs[idx[i]].ms * sc[k] * std::max(std::fabs(ux), std::fabs(uy)) / du;
+                t.au = P2{ux / du * fm, uy / du * fm};
+                t.av = P2{-t.au.y, t.au.x};
+                if (ux * vy - uy * vx < 0) t.av = P2{-t.av.x, -t.av.y};
+                t.score = fitFinder(im, t.c, t.au, t.av);
+                if (t.score > e.score) e = t;
+                if (e.score > 0.7f) break;
+            }
             fits.push_back(e);
             hit = &fits.back();
         }
@@ -879,7 +888,10 @@ bool tryTriple(Ctx& c, const std::vector<Finder>& fs, std::vector<FitEntry>& fit
         au[i] = a; av[i] = b;
         minFit = std::min(minFit, hit->score);
     }
-    if (minFit < 0.4f) return false;
+    if (minFit < 0.4f) {
+        TRACE(" triple (%.1f,%.1f)(%.1f,%.1f)(%.1f,%.1f) rejected: fit %.2f\n", tl.x, tl.y, tr.x, tr.y, bl.x, bl.y, minFit);
+        return false;
+    }
     tl = cen[0]; tr = cen[1]; bl = cen[2];
     ux = tr.x - tl.x; uy = tr.y - tl.y; vx = bl.x - tl.x; vy = bl.y - tl.y;
     du = std::hypot(ux, uy); dv = std::hypot(vx, vy);
@@ -943,7 +955,7 @@ bool tryTriple(Ctx& c, const std::vector<Finder>& fs, std::vector<FitEntry>& fit
 struct Triple { int a, b, c; float score; };
 
 // Enumerate plausible finder triples (a = top-left), best first.
-void buildTriples(const std::vector<Finder>& f, const std::vector<float>& qual, std::vector<Triple>& out) {
+void buildTriples(const std::vector<Finder>& f, const std::vector<float>& qual, bool blob, std::vector<Triple>& out) {
     out.clear();
     const int n = (int)f.size();
     for (int i = 0; i < n; i++)
@@ -952,7 +964,7 @@ void buildTriples(const std::vector<Finder>& f, const std::vector<float>& qual, 
                 int id[3] = {i, j, k};
                 float msMin = std::min(f[i].ms, std::min(f[j].ms, f[k].ms));
                 float msMax = std::max(f[i].ms, std::max(f[j].ms, f[k].ms));
-                if (msMax > 1.8f * msMin) continue;
+                if (!blob && msMax > 1.8f * msMin) continue;
                 auto d2 = [&](int p, int q) {
                     float dx = f[p].x - f[q].x, dy = f[p].y - f[q].y;
                     return dx * dx + dy * dy;
@@ -972,10 +984,11 @@ void buildTriples(const std::vector<Finder>& f, const std::vector<float>& qual, 
                 if (std::fabs(cosang) > 0.5f) continue;
                 float ms = (f[i].ms + f[j].ms + f[k].ms) / 3;
                 float nmod = 0.5f * (lu + lv) / ms;
-                if (nmod < 9 || nmod > 250) continue;
+                if (!blob && (nmod < 9 || nmod > 250)) continue;
                 if (ux * vy - uy * vx < 0) std::swap(b, c);
                 float q = (qual[i] + qual[j] + qual[k]) / 3;
-                float score = (1 - ratio) + std::fabs(cosang) + 0.5f * (msMax / msMin - 1) + 1.5f * (1 - q);
+                float score = (1 - ratio) + std::fabs(cosang) + 1.5f * (1 - q);
+                if (!blob) score += 0.5f * (msMax / msMin - 1);
                 out.push_back({a, b, c, score});
             }
     std::sort(out.begin(), out.end(), [](const Triple& x, const Triple& y) { return x.score < y.score; });
@@ -995,12 +1008,18 @@ bool sameSymbol(const Result& a, const Result& b) {
 // Detect at one scale / binarization and decode from the full-resolution image.
 // Returns true if scanning can stop.
 bool scanAt(Ctx& c, const Img& det, float scale, int binMode, std::vector<Result>& results) {
-    std::vector<uint8_t> bin;
-    if (binMode == 0) binarize(det, bin);
-    else binarizeMean(det, bin, binMode);
     std::vector<Finder> fs;
-    findFinders(bin.data(), det.w, det.h, fs);
+    if (binMode < 0) {
+        findFindersBlob(det, fs);
+    } else {
+        std::vector<uint8_t> bin;
+        if (binMode == 0) binarize(det, bin);
+        else binarizeMean(det, bin, binMode);
+        findFinders(bin.data(), det.w, det.h, fs);
+    }
     TRACE("scale %.2f bin %d: %zu finders\n", scale, binMode, fs.size());
+    if (c.trace && binMode < 0)
+        for (const Finder& f : fs) TRACE("   blob (%.1f,%.1f) s %.2f\n", f.x, f.y, f.ms);
     if (fs.size() < 3) return false;
     // quality: fraction of the expected confirming scan lines (3 modules high)
     auto quality = [](const Finder& f) { return std::min(1.0f, f.count / (2.5f * f.ms)); };
@@ -1019,7 +1038,7 @@ bool scanAt(Ctx& c, const Img& det, float scale, int binMode, std::vector<Result
         fs[i].x *= inv; fs[i].y *= inv; fs[i].ms *= inv;
     }
     std::vector<Triple> tr;
-    buildTriples(fs, qual, tr);
+    buildTriples(fs, qual, binMode < 0, tr);
     std::vector<char> used(fs.size(), 0);
     std::vector<FitEntry> fits;
     int maxTry = c.opt.effort == 0 ? 6 : (c.opt.effort == 1 ? 30 : 80);
@@ -1029,7 +1048,7 @@ bool scanAt(Ctx& c, const Img& det, float scale, int binMode, std::vector<Result
         if (tries++ >= maxTry && !c.opt.multi) break;
         if (tries > 400) break;
         Result r;
-        if (tryTriple(c, fs, fits, t.a, t.b, t.c, r)) {
+        if (tryTriple(c, fs, fits, t.a, t.b, t.c, binMode < 0, r)) {
             used[t.a] = used[t.b] = used[t.c] = 1;
             bool dup = false;
             for (const Result& o : results) dup |= sameSymbol(o, r);
@@ -1079,6 +1098,7 @@ void scanImpl(const Img& im, const Options& opt, std::vector<Result>& results,
     }
     if (std::min(im.w, im.h) >= 160 && scanAt(c, getHalf(), 0.5f, 0, results)) return;
     if (opt.effort <= 1) return;
+    if (scanAt(c, im, 1.0f, -1, results)) return;
     boxBlur3(im, blur);
     if (scanAt(c, blur.img(), 1.0f, 0, results)) return;
     if (scanAt(c, im, 1.0f, 12, results)) return;
