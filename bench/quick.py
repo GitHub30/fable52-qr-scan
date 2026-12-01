@@ -14,7 +14,7 @@ for cfg in CFG:
     for s in range(n):
         text, ver, imgs = synth.make_case(s, **cfg)
         for k, f in D.items():
-            t = time.perf_counter(); r = f(imgs[0]); tm[k] += time.perf_counter() - t
+            t = time.perf_counter(); r = [x[0] for x in f(imgs[0])]; tm[k] += time.perf_counter() - t
             res[k] += text in r
             bad[k] += any(x != text for x in r)
     print(cfg, imgs[0].shape, flush=True)

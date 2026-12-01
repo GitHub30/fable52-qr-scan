@@ -23,55 +23,64 @@ def _text(b):
     return b.decode("latin-1")
 
 
-def make_decoders(names=None):
+def _c(pts):
+    a = np.asarray(pts, dtype=np.float64).reshape(-1, 2)
+    return float(a[:, 0].mean()), float(a[:, 1].mean())
+
+
+def make_decoders(names=None, multi=False):
+    """Decoders return a list of (text, centre_x, centre_y)."""
     dec = {}
 
     import fqr
-    dec["fqr"] = lambda im: [r.text for r in fqr.scan(im, effort=2)]
-    dec["fqr-fast"] = lambda im: [r.text for r in fqr.scan(im, effort=0)]
+    dec["fqr"] = lambda im: [(r.text, *_c(r.corners)) for r in fqr.scan(im, effort=2, multi=multi)]
+    dec["fqr-fast"] = lambda im: [(r.text, *_c(r.corners)) for r in fqr.scan(im, effort=0, multi=multi)]
 
     try:
         import zxingcpp
         fmt = zxingcpp.BarcodeFormat.QRCode
-        dec["zxing-cpp"] = lambda im: [_text(r.bytes) for r in zxingcpp.read_barcodes(im, formats=fmt)]
-        dec["zxing-cpp+denoise"] = lambda im: [
-            _text(r.bytes) for r in zxingcpp.read_barcodes(im, formats=fmt, try_denoise=True)]
+
+        def zx(im, **kw):
+            out = []
+            for r in zxingcpp.read_barcodes(im, formats=fmt, **kw):
+                p = r.position
+                out.append((_text(r.bytes), *_c([(q.x, q.y) for q in (p.top_left, p.top_right, p.bottom_right, p.bottom_left)])))
+            return out
+        dec["zxing-cpp"] = zx
+        dec["zxing-cpp+denoise"] = lambda im: zx(im, try_denoise=True)
     except ImportError:
         pass
 
     try:
         from pyzbar import pyzbar
         sym = [pyzbar.ZBarSymbol.QRCODE]
-        dec["zbar"] = lambda im: [_text(r.data) for r in pyzbar.decode(im, symbols=sym)]
+        dec["zbar"] = lambda im: [(_text(r.data), *_c([(q.x, q.y) for q in r.polygon])) for r in pyzbar.decode(im, symbols=sym)]
     except Exception:
         pass
 
-    cvd = cv2.QRCodeDetector()
-
-    def opencv(im):
-        try:
-            ok, texts, _, _ = cvd.detectAndDecodeMulti(im)
-        except cv2.error:
-            return []
-        return [t for t in texts if t] if ok else []
-    dec["opencv"] = opencv
-
-    if hasattr(cv2, "QRCodeDetectorAruco"):
-        cva = cv2.QRCodeDetectorAruco()
-
-        def aruco(im):
+    def _cv(det):
+        def f(im):
             try:
-                ok, texts, _, _ = cva.detectAndDecodeMulti(im)
+                ok, texts, pts, _ = det.detectAndDecodeMulti(im)
             except cv2.error:
                 return []
-            return [t for t in texts if t] if ok else []
-        dec["opencv-aruco"] = aruco
+            if not ok:
+                return []
+            return [(t, *_c(p)) for t, p in zip(texts, pts) if t]
+        return f
+    dec["opencv"] = _cv(cv2.QRCodeDetector())
+    if hasattr(cv2, "QRCodeDetectorAruco"):
+        dec["opencv-aruco"] = _cv(cv2.QRCodeDetectorAruco())
 
     if MODEL_DIR and hasattr(cv2, "wechat_qrcode_WeChatQRCode"):
         p = lambda f: os.path.join(MODEL_DIR, f)
         wc = cv2.wechat_qrcode_WeChatQRCode(p("detect.prototxt"), p("detect.caffemodel"),
                                             p("sr.prototxt"), p("sr.caffemodel"))
-        dec["wechat"] = lambda im: [t for t in wc.detectAndDecode(im)[0] if t]
+
+        def wechat(im):
+            texts, pts = wc.detectAndDecode(im)
+            return [(t, *_c(q)) for t, q in zip(texts, pts) if t]
+        dec["wechat"] = wechat
 
     if names:
         dec = {k: v for k, v in dec.items() if k in names}

@@ -278,7 +278,7 @@ float refineQuad(const Img& im, float q[8], int N, const TPts& tp, float msPx) {
 
 // Fit a local affine frame (centre + module axes) to one finder pattern by
 // maximising the correlation with the 9x9 finder template. Returns the score.
-float fitFinder(const Img& im, P2& c, P2& au, P2& av) {
+float fitFinder(const Img& im, P2& c, P2& au, P2& av, bool patient = false) {
     static float tx[81], ty[81], tt[81], tw[81];
     static bool init = false;
     if (!init) {
@@ -295,7 +295,7 @@ float fitFinder(const Img& im, P2& c, P2& au, P2& av) {
     }
     float p[6] = {c.x, c.y, au.x, au.y, av.x, av.y};
     const float ms = 0.5f * (std::hypot(au.x, au.y) + std::hypot(av.x, av.y));
-    const bool multi = ms >= 1.6f;
+    bool multi = false;
     auto score = [&]() {
         double sw = 0, sv = 0, svv = 0, st = 0, stt = 0, stv = 0;
         for (int i = 0; i < 81; i++) {
@@ -319,8 +319,14 @@ float fitFinder(const Img& im, P2& c, P2& au, P2& av) {
         return (float)((stv / sw - mv * mt) / std::sqrt(vv * vt));
     };
     float best = score();
+    if (best < 0.1f && !patient) return best;  // nothing finder-like here
     const float steps[4] = {0.5f, 0.25f, 0.12f, 0.06f};
-    for (float st : steps) {
+    for (int lv = 0; lv < 4; lv++) {
+        if (lv == 2) {
+            if (best < 0.3f && !patient) break;
+            if (ms >= 1.6f) { multi = true; best = score(); }
+        }
+        const float st = steps[lv];
         for (int sweep = 0; sweep < 3; sweep++) {
             bool improved = false;
             for (int k = 0; k < 6; k++) {
@@ -386,9 +392,50 @@ float findAlignment(const Img& im, P2& guess, P2 ux, P2 vy, float radius) {
     return best;
 }
 
+// 5x5 alignment pattern correlation at image position c with module axes ux, vy
+float alignScore(const Img& im, P2 c, P2 ux, P2 vy) {
+    double sv = 0, svv = 0, stv = 0;
+    for (int dy = -2; dy <= 2; dy++)
+        for (int dx = -2; dx <= 2; dx++) {
+            float t = std::max(std::abs(dx), std::abs(dy)) == 1 ? -1.0f : 1.0f;
+            float v = 255.0f - bil(im, c.x + dx * ux.x + dy * vy.x, c.y + dx * ux.y + dy * vy.y);
+            sv += v; svv += v * v; stv += v * t;
+        }
+    const double mt = 9.0 / 25.0;  // 17 dark, 8 light
+    double mv = sv / 25, vv = svv / 25 - mv * mv, vt = 1 - mt * mt;
+    if (vv < 4.0) return 0;
+    return (float)((stv / 25 - mv * mt) / std::sqrt(vv * vt));
+}
+
 // ------------------------------------------------------------ soft sampling
+// Local grid correction for large symbols: image-space displacement of every
+// alignment pattern relative to the global homography, interpolated bilinearly
+// between the alignment grid nodes. Handles lens distortion and bent paper.
+struct Mesh {
+    int na = 0;
+    std::vector<float> pos;  // node coordinates in modules (pattern centres)
+    std::vector<P2> off;     // na*na displacements in pixels
+    int found = 0;
+    inline void at(float mx, float my, float& dx, float& dy) const {
+        int i = 0, j = 0;
+        while (i < na - 2 && mx > pos[i + 1]) i++;
+        while (j < na - 2 && my > pos[j + 1]) j++;
+        float tx = (mx - pos[i]) / (pos[i + 1] - pos[i]);
+        float ty = (my - pos[j]) / (pos[j + 1] - pos[j]);
+        tx = tx < 0 ? 0 : (tx > 1 ? 1 : tx);
+        ty = ty < 0 ? 0 : (ty > 1 ? 1 : ty);
+        const P2& a = off[(size_t)j * na + i];
+        const P2& b = off[(size_t)j * na + i + 1];
+        const P2& c = off[(size_t)(j + 1) * na + i];
+        const P2& d = off[(size_t)(j + 1) * na + i + 1];
+        dx = (a.x + (b.x - a.x) * tx) * (1 - ty) + (c.x + (d.x - c.x) * tx) * ty;
+        dy = (a.y + (b.y - a.y) * tx) * (1 - ty) + (c.y + (d.y - c.y) * tx) * ty;
+    }
+};
+
 // Sample the symbol on its module grid (grey level per module).
-void sampleGrid(const Img& im, const Homog& H, int N, float msPx, std::vector<float>& out) {
+void sampleGrid(const Img& im, const Homog& H, int N, float msPx, std::vector<float>& out,
+                const Mesh* mesh = nullptr) {
     out.resize((size_t)N * N);
     int taps = msPx < 2.0f ? 1 : (msPx < 5.0f ? 2 : 3);
     float off[3];
@@ -398,12 +445,13 @@ void sampleGrid(const Img& im, const Homog& H, int N, float msPx, std::vector<fl
     float norm = 1.0f / (taps * taps);
     for (int y = 0; y < N; y++)
         for (int x = 0; x < N; x++) {
-            float s = 0;
+            float s = 0, dx = 0, dy = 0;
+            if (mesh) mesh->at(x + 0.5f, y + 0.5f, dx, dy);
             for (int j = 0; j < taps; j++)
                 for (int i = 0; i < taps; i++) {
                     float px, py;
                     H.map(x + 0.5f + off[i], y + 0.5f + off[j], px, py);
-                    s += bil(im, px, py);
+                    s += bil(im, px + dx, py + dy);
                 }
             out[(size_t)y * N + x] = s * norm;
         }
@@ -462,6 +510,67 @@ void normalizeSamples(const std::vector<float>& v, int N, std::vector<float>& z)
         float t = (hi[i] - v[i]) / range;
         z[i] = std::min(1.25f, std::max(-0.25f, t));
     }
+}
+
+// Locate every alignment pattern starting from the global homography. Nodes
+// are visited row by row and predicted from already located neighbours, so
+// smooth deviations from the homography are followed across the symbol.
+bool buildMesh(const Img& im, const Homog& H, const VersionInfo& vi, Mesh& mesh) {
+    const int na = (int)vi.align.size();
+    if (na < 3) return false;
+    mesh.na = na;
+    mesh.pos.resize(na);
+    for (int i = 0; i < na; i++) mesh.pos[i] = vi.align[i] + 0.5f;
+    mesh.off.assign((size_t)na * na, P2{0, 0});
+    mesh.found = 0;
+    std::vector<char> ok((size_t)na * na, 0);
+    for (int j = 0; j < na; j++)
+        for (int i = 0; i < na; i++) {
+            size_t idx = (size_t)j * na + i;
+            // prediction from neighbours
+            P2 pred{0, 0};
+            if (i > 0 && j > 0) {
+                const P2 &l = mesh.off[idx - 1], &u = mesh.off[idx - na], &d = mesh.off[idx - na - 1];
+                pred = P2{l.x + u.x - d.x, l.y + u.y - d.y};
+            } else if (i > 0) {
+                pred = mesh.off[idx - 1];
+            } else if (j > 0) {
+                pred = mesh.off[idx - na];
+            }
+            mesh.off[idx] = pred;
+            bool finderCorner = (i == 0 && j == 0) || (i == na - 1 && j == 0) || (i == 0 && j == na - 1);
+            if (finderCorner) { mesh.off[idx] = P2{0, 0}; continue; }
+            float mx = mesh.pos[i], my = mesh.pos[j];
+            P2 c0, cx, cy;
+            H.map(mx, my, c0.x, c0.y);
+            H.map(mx + 1, my, cx.x, cx.y);
+            H.map(mx, my + 1, cy.x, cy.y);
+            P2 ux{cx.x - c0.x, cx.y - c0.y}, vy{cy.x - c0.x, cy.y - c0.y};
+            P2 base{c0.x + pred.x, c0.y + pred.y};
+            float bo = 0, bp = 0, best = -2;
+            for (float oy = -1.0f; oy <= 1.0f; oy += 0.25f)
+                for (float ox = -1.0f; ox <= 1.0f; ox += 0.25f) {
+                    float sc = alignScore(im, P2{base.x + ox * ux.x + oy * vy.x, base.y + ox * ux.y + oy * vy.y}, ux, vy) -
+                               0.02f * (std::fabs(ox) + std::fabs(oy));
+                    if (sc > best) { best = sc; bo = ox; bp = oy; }
+                }
+            for (float step = 0.125f; step >= 0.06f; step *= 0.5f) {
+                float co = bo, cp = bp;
+                best = -2;
+                for (int b = -1; b <= 1; b++)
+                    for (int a = -1; a <= 1; a++) {
+                        float ox = co + a * step, oy = cp + b * step;
+                        float sc = alignScore(im, P2{base.x + ox * ux.x + oy * vy.x, base.y + ox * ux.y + oy * vy.y}, ux, vy);
+                        if (sc > best) { best = sc; bo = ox; bp = oy; }
+                    }
+            }
+            if (best > 0.5f) {
+                mesh.off[idx] = P2{pred.x + bo * ux.x + bp * vy.x, pred.y + bo * ux.y + bp * vy.y};
+                ok[idx] = 1;
+                mesh.found++;
+            }
+        }
+    return mesh.found * 2 >= na * na - 3;
 }
 
 // --------------------------------------------------------------- deblurring
@@ -771,16 +880,28 @@ bool tryVersion(Ctx& c, P2 tl, P2 tr, P2 bl, P2 br, int ver, bool directOnly, Re
             }
         }
     }
+    // cheap plausibility checks before any full sampling
+    float quick = funcScore(im, H, tp, 1);
+    if (quick < 0.15f) return false;
     std::vector<float> samples, z;
-    sampleGrid(im, H, N, msPx, samples);
-    normalizeSamples(samples, N, z);
     auto finish = [&](const char* stage) {
         memcpy(res.corners, q, sizeof(q));
         res.framesUsed = 1;
         TRACE("  v%d decoded (%s)\n", ver, stage);
         return true;
     };
-    if (decodeDirect(z, vi, res)) return finish("direct");
+    float timing = templateScore(im, H, tp.tx.data(), tp.ty.data(), tp.tt.data(), nullptr, (int)tp.tx.size(), 1);
+    Mesh mesh;
+    if (timing > 0.3f) {
+        sampleGrid(im, H, N, msPx, samples);
+        normalizeSamples(samples, N, z);
+        if (decodeDirect(z, vi, res)) return finish("direct");
+        if (ver >= 7 && !directOnly && buildMesh(im, H, vi, mesh)) {
+            sampleGrid(im, H, N, msPx, samples, &mesh);
+            normalizeSamples(samples, N, z);
+            if (decodeDirect(z, vi, res)) return finish("mesh");
+        }
+    }
     if (directOnly || c.opt.effort <= 0) return false;
     for (const Tried& t : c.tried) {
         float tol = 1.0f * msPx + 0.5f;
@@ -796,7 +917,9 @@ bool tryVersion(Ctx& c, P2 tl, P2 tr, P2 bl, P2 br, int ver, bool directOnly, Re
     TRACE("  v%d refine score %.3f ms %.2f\n", ver, score, msPx);
     if (score < 0.25f) return false;
     if (!quadToHomog(q, N, H)) return false;
-    sampleGrid(im, H, N, msPx, samples);
+    const Mesh* useMesh = (ver >= 7 && buildMesh(im, H, vi, mesh)) ? &mesh : nullptr;
+    TRACE("  v%d mesh %s (%d nodes)\n", ver, useMesh ? "on" : "off", mesh.found);
+    sampleGrid(im, H, N, msPx, samples, useMesh);
     normalizeSamples(samples, N, z);
     if (ver >= 7) {
         std::vector<float> soft(z.size());
@@ -872,7 +995,7 @@ bool tryTriple(Ctx& c, const std::vector<Finder>& fs, std::vector<FitEntry>& fit
                 t.au = P2{ux / du * fm, uy / du * fm};
                 t.av = P2{-t.au.y, t.au.x};
                 if (ux * vy - uy * vx < 0) t.av = P2{-t.av.x, -t.av.y};
-                t.score = fitFinder(im, t.c, t.au, t.av);
+                t.score = fitFinder(im, t.c, t.au, t.av, blob);
                 if (t.score > e.score) e = t;
                 if (e.score > 0.7f) break;
             }
