@@ -28,6 +28,49 @@ def _c(pts):
     return float(a[:, 0].mean()), float(a[:, 1].mean())
 
 
+def _qrscan(libpath, effort, max_symbols):
+    """qrscan (github.com/GitHub30/opus55-qr-scan) through its C API.
+
+    Library defaults are kept (QR + Micro QR, inverted symbols enabled); only the
+    effort level and, for single-symbol tests, max_symbols are set.
+    """
+    import ctypes as C
+
+    class Opt(C.Structure):
+        _fields_ = [("formats", C.c_int), ("effort", C.c_int), ("try_invert", C.c_int), ("max_symbols", C.c_int)]
+
+    class Res(C.Structure):
+        _fields_ = [("format", C.c_int), ("version", C.c_int), ("ec_level", C.c_char), ("mask", C.c_int),
+                    ("mirrored", C.c_int), ("inverted", C.c_int), ("corners", C.c_float * 8),
+                    ("text", C.c_void_p), ("text_len", C.c_size_t), ("bytes", C.c_void_p), ("bytes_len", C.c_size_t),
+                    ("eci", C.c_int), ("sa_index", C.c_int), ("sa_count", C.c_int), ("sa_parity", C.c_int),
+                    ("errors_corrected", C.c_int), ("module_size", C.c_float)]
+
+    lib = C.CDLL(libpath)
+    lib.qrscan_decode_gray.restype = C.c_void_p
+    lib.qrscan_decode_gray.argtypes = [C.c_void_p, C.c_int, C.c_int, C.c_int, C.POINTER(Opt)]
+    lib.qrscan_results_count.argtypes = [C.c_void_p]
+    lib.qrscan_results_get.restype = C.POINTER(Res)
+    lib.qrscan_results_get.argtypes = [C.c_void_p, C.c_int]
+    lib.qrscan_results_free.argtypes = [C.c_void_p]
+    opt = Opt()
+    lib.qrscan_default_options(C.byref(opt))
+    opt.effort = effort
+    opt.max_symbols = max_symbols
+
+    def f(im):
+        a = np.ascontiguousarray(im)
+        h, w = a.shape
+        r = lib.qrscan_decode_gray(a.ctypes.data, w, h, a.strides[0], C.byref(opt))
+        out = []
+        for i in range(lib.qrscan_results_count(r)):
+            x = lib.qrscan_results_get(r, i).contents
+            out.append((_text(C.string_at(x.bytes, x.bytes_len)), *_c(list(x.corners))))
+        lib.qrscan_results_free(r)
+        return out
+    return f
+
+
 def make_decoders(names=None, multi=False):
     """Decoders return a list of (text, centre_x, centre_y)."""
     dec = {}
@@ -82,6 +125,13 @@ def make_decoders(names=None, multi=False):
             return [(t, *_c(q)) for t, q in zip(texts, pts) if t]
         dec["wechat"] = wechat
 
+    qlib = os.environ.get("QRSCAN_LIB", "")
+    if qlib and os.path.exists(qlib):
+        for nm, eff in (("qrscan", 1), ("qrscan-fast", 0), ("qrscan-thorough", 2)):
+            dec[nm] = _qrscan(qlib, eff, 0 if multi else 1)
+
+    if not names and os.environ.get("BENCH_DECODERS"):
+        names = os.environ["BENCH_DECODERS"].split(",")
     if names:
         dec = {k: v for k, v in dec.items() if k in names}
     return dec

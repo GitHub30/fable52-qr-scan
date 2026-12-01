@@ -28,6 +28,12 @@
 複数フレーム融合(2 px/モジュール、ボケ σ=1.3 px、ノイズ σ=20):
 4 フレームで **98%**(同じ 4 フレームを 1 枚ずつ読む方式では fqr 40%、zxing-cpp / WeChat 0%)。
 
+### qrscan(Opus 5.5 製)との比較
+
+同じ課題で作られた [qrscan](https://github.com/GitHub30/opus55-qr-scan) とも実測で比べました。
+極小・ボケ・複合劣化は fqr、強ノイズ・強い射影・欠損・高バージョン・Micro QR/反転対応と難画像での速度は qrscan が優位で、
+実写は互角(722 対 723)です。詳細は [docs/VS_QRSCAN.md](docs/VS_QRSCAN.md)。
+
 ### DENSO WAVE との比較について
 
 DENSO WAVE のデコードエンジンは非公開の商用製品(スキャナ内蔵/有償 SDK)で、この開発環境では入手も実行もできないため、

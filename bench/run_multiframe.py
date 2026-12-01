@@ -20,7 +20,7 @@ CONDITIONS = [
     ("2 px/module, blur 1.3, noise 20", dict(module_px=2, blur=1.3, noise=20)),
 ]
 KS = [1, 2, 4, 8, 16]
-SINGLE = ["fqr", "zxing-cpp", "wechat"]
+SINGLE = os.environ.get("BENCH_MF_SINGLE", "fqr,zxing-cpp,wechat").split(",")
 _D = None
 
 

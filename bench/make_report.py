@@ -5,7 +5,8 @@ usage: make_report.py RESULT_DIR > tables.md
 import json, os, statistics, sys
 
 d = sys.argv[1]
-ORDER = ["fqr", "fqr-fast", "zxing-cpp", "zxing-cpp+denoise", "zbar", "opencv", "opencv-aruco", "wechat"]
+ORDER = ["fqr", "fqr-fast", "qrscan-thorough", "qrscan", "qrscan-fast", "zxing-cpp", "zxing-cpp+denoise", "zbar",
+         "opencv", "opencv-aruco", "wechat"]
 
 
 def cols(names):
@@ -77,9 +78,9 @@ if os.path.exists(p):
     print("## Multi-frame (success within the first K frames, %)\n")
     for ci, cname in enumerate(j["conditions"]):
         rs = [r for r in j["rows"] if r["cond"] == ci]
-        names = [n for n in ["fqr-multiframe", "fqr", "zxing-cpp", "wechat"] if n in rs[0]["first"]]
-        label = {"fqr-multiframe": "fqr MultiFrameScanner (fusion)", "fqr": "fqr, best single frame",
-                 "zxing-cpp": "zxing-cpp, best single frame", "wechat": "wechat, best single frame"}
+        names = ["fqr-multiframe"] + [n for n in rs[0]["first"] if n != "fqr-multiframe"]
+        label = {n: n + ", best single frame" for n in names}
+        label["fqr-multiframe"] = "fqr MultiFrameScanner (fusion)"
         rows = [[label[nm]] + [f"{sum(1 for r in rs if 0 <= r['first'][nm] < k) / len(rs) * 100:.0f}" for k in j["ks"]]
                 for nm in names]
         print(f"**{cname}** (n = {len(rs)})\n")
