@@ -13,11 +13,11 @@ import synth
 import decoders as dec_mod
 
 CONDITIONS = [
-    ("blur σ=2.4px @3px/module", dict(module_px=3, blur=2.4, noise=5)),
-    ("blur σ=2.7px @3px/module", dict(module_px=3, blur=2.7, noise=5)),
-    ("noise σ=110 @3px/module", dict(module_px=3, noise=110)),
-    ("1.0px/module, blur 0.3, noise 6", dict(module_px=1.0, blur=0.3, noise=6)),
-    ("2px/module, blur 1.3, noise 20", dict(module_px=2, blur=1.3, noise=20)),
+    ("blur sigma 2.4 px at 3 px/module, noise 5", dict(module_px=3, blur=2.4, noise=5)),
+    ("blur sigma 2.5 px at 3 px/module, noise 5", dict(module_px=3, blur=2.5, noise=5)),
+    ("noise sigma 140 at 3 px/module", dict(module_px=3, noise=140)),
+    ("1.0 px/module, blur 0.3, noise 6", dict(module_px=1.0, blur=0.3, noise=6)),
+    ("2 px/module, blur 1.3, noise 20", dict(module_px=2, blur=1.3, noise=20)),
 ]
 KS = [1, 2, 4, 8, 16]
 SINGLE = ["fqr", "zxing-cpp", "wechat"]
