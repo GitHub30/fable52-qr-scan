@@ -21,7 +21,7 @@ _lib.fqr_scan.argtypes = [_u8p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes
 _lib.fqr_count.argtypes = [ctypes.c_void_p]
 _lib.fqr_data.restype = _u8p
 _lib.fqr_data.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_int)]
-_lib.fqr_info.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_int * 6),
+_lib.fqr_info.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_int * 8),
                           ctypes.POINTER(ctypes.c_float * 8)]
 _lib.fqr_free.argtypes = [ctypes.c_void_p]
 _lib.fqr_mf_new.restype = ctypes.c_void_p
@@ -33,7 +33,7 @@ _lib.fqr_mf_free.argtypes = [ctypes.c_void_p]
 
 
 class Result:
-    __slots__ = ("bytes", "version", "ec_level", "mask", "mirrored", "eci", "frames_used", "corners")
+    __slots__ = ("bytes", "version", "ec_level", "mask", "mirrored", "inverted", "eci", "frames_used", "corners")
 
     @property
     def text(self):
@@ -63,13 +63,14 @@ def _collect(h):
         for i in range(_lib.fqr_count(h)):
             n = ctypes.c_int()
             p = _lib.fqr_data(h, i, ctypes.byref(n))
-            info = (ctypes.c_int * 6)()
+            info = (ctypes.c_int * 8)()
             corners = (ctypes.c_float * 8)()
             _lib.fqr_info(h, i, ctypes.byref(info), ctypes.byref(corners))
             r = Result()
             r.bytes = ctypes.string_at(p, n.value)
             r.version, r.ec_level, r.mask = info[0], chr(info[1]), info[2]
             r.mirrored, r.eci, r.frames_used = bool(info[3]), info[4], info[5]
+            r.inverted = bool(info[6])
             r.corners = [(corners[2 * k], corners[2 * k + 1]) for k in range(4)]
             out.append(r)
     finally:
@@ -77,18 +78,22 @@ def _collect(h):
     return out
 
 
-def scan(img, effort=2, multi=False):
+def _flags(multi, try_invert):
+    return (1 if multi else 0) | (0 if try_invert else 2)
+
+
+def scan(img, effort=2, multi=False, try_invert=True):
     """Scan a grayscale (H,W) or colour (H,W,3) uint8 array. Returns a list of Result."""
     a = _gray(img)
     h, w = a.shape
-    return _collect(_lib.fqr_scan(a.ctypes.data_as(_u8p), w, h, a.strides[0], effort, int(multi)))
+    return _collect(_lib.fqr_scan(a.ctypes.data_as(_u8p), w, h, a.strides[0], effort, _flags(multi, try_invert)))
 
 
 class MultiFrameScanner:
     """Fuses several frames of the same symbol when single frames are unreadable."""
 
-    def __init__(self, effort=2, multi=False):
-        self._h = _lib.fqr_mf_new(effort, int(multi))
+    def __init__(self, effort=2, multi=False, try_invert=True):
+        self._h = _lib.fqr_mf_new(effort, _flags(multi, try_invert))
 
     def feed(self, img):
         a = _gray(img)

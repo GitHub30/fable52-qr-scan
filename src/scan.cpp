@@ -195,6 +195,40 @@ bool quadFromPoints(const P2 m[4], const P2 p[4], int N, float q[8]) {
     return true;
 }
 
+// Least-squares homography through n >= 4 correspondences (module -> image).
+// h[8] maps (u,v) to ((h0 u + h1 v + h2) / w, (h3 u + h4 v + h5) / w), w = h6 u + h7 v + 1.
+bool fitHomography(const P2* m, const P2* p, int n, double h[8]) {
+    double A[8][9] = {{0}};
+    auto acc = [&](const double r[8], double rhs) {
+        for (int i = 0; i < 8; i++) {
+            for (int j = 0; j < 8; j++) A[i][j] += r[i] * r[j];
+            A[i][8] += r[i] * rhs;
+        }
+    };
+    for (int i = 0; i < n; i++) {
+        double u = m[i].x, v = m[i].y, x = p[i].x, y = p[i].y;
+        const double r0[8] = {u, v, 1, 0, 0, 0, -u * x, -v * x};
+        const double r1[8] = {0, 0, 0, u, v, 1, -u * y, -v * y};
+        acc(r0, x);
+        acc(r1, y);
+    }
+    for (int c = 0; c < 8; c++) {
+        int piv = c;
+        for (int r = c + 1; r < 8; r++)
+            if (std::fabs(A[r][c]) > std::fabs(A[piv][c])) piv = r;
+        if (std::fabs(A[piv][c]) < 1e-12) return false;
+        if (piv != c)
+            for (int k = 0; k < 9; k++) std::swap(A[piv][k], A[c][k]);
+        for (int r = 0; r < 8; r++) {
+            if (r == c) continue;
+            double f = A[r][c] / A[c][c];
+            for (int k = c; k < 9; k++) A[r][k] -= f * A[c][k];
+        }
+    }
+    for (int i = 0; i < 8; i++) h[i] = A[i][8] / A[i][i];
+    return true;
+}
+
 // ------------------------------------------------- function pattern template
 struct TPts {
     std::vector<float> x, y, t, w;  // module coords (centres), +1 dark / -1 light, weight
@@ -278,6 +312,21 @@ float refineQuad(const Img& im, float q[8], int N, const TPts& tp, float msPx) {
     if (!quadToHomog(q, N, H)) return 0;
     const int taps = msPx < 1.6f ? 1 : 4;
     float best = funcScore(im, H, tp, taps);
+    if (best < 0.75f && N <= 45) {
+        // The corner without a finder pattern is the least constrained one
+        // (strong perspective, bent paper): search it on a coarse grid first.
+        float bx = q[4], by = q[5], gb = funcScore(im, H, tp, 1), ox = 0, oy = 0;
+        for (float dy = -3.0f; dy <= 3.0f; dy += 0.5f)
+            for (float dx = -3.0f; dx <= 3.0f; dx += 0.5f) {
+                q[4] = bx + dx * msPx; q[5] = by + dy * msPx;
+                if (!quadToHomog(q, N, H)) continue;
+                float sc = funcScore(im, H, tp, 1);
+                if (sc > gb + 1e-4f) { gb = sc; ox = dx; oy = dy; }
+            }
+        q[4] = bx + ox * msPx; q[5] = by + oy * msPx;
+        quadToHomog(q, N, H);
+        best = funcScore(im, H, tp, taps);
+    }
     const float steps[4] = {0.6f, 0.3f, 0.15f, 0.07f};
     for (float s : steps) {
         float step = s * msPx;
@@ -346,8 +395,8 @@ float fitFinder(const Img& im, P2& c, P2& au, P2& av, bool patient = false) {
     };
     float best = score();
     if (!patient) {
-        // the run-length module size can be off (damage, blur): also screen
-        // a smaller and a larger start scale before giving up
+        // the run-length module size can be off (damage): also screen a
+        // smaller and a larger start scale before giving up
         float bestScale = 1.0f;
         for (float sc : {0.77f, 1.3f}) {
             for (int k = 2; k < 6; k++) p[k] *= sc;
@@ -388,7 +437,7 @@ float fitFinder(const Img& im, P2& c, P2& au, P2& av, bool patient = false) {
 
 // Quick finder check without any optimisation: best template correlation
 // over a few orientations and scales around the run-length estimate.
-float screenFinder(const Img& im, float cx, float cy, float ms) {
+float screenFinder(const Img& im, float cx, float cy, float ms, bool wide = false, float* bestScale = nullptr) {
     static float tx[49], ty[49], tt[49];
     static bool init = false;
     if (!init) {
@@ -408,8 +457,11 @@ float screenFinder(const Img& im, float cx, float cy, float ms) {
         float ca = std::cos(ang), sa = std::sin(ang);
         // run lengths are measured along the image axes: m = ms * max(|cos|, |sin|)
         float m0 = ms * std::max(std::fabs(ca), std::fabs(sa));
-        for (float sc : {0.8f, 1.0f, 1.25f}) {
-            float m = m0 * sc;
+        static const float narrow[3] = {0.8f, 1.0f, 1.25f}, broad[5] = {0.7f, 1.0f, 1.4f, 1.9f, 2.6f};
+        const float* scales = wide ? broad : narrow;
+        for (int si = 0; si < (wide ? 5 : 3); si++) {
+            const float sc = scales[si];
+            float m = (wide ? ms : m0) * sc;
             double sv = 0, svv = 0, stv = 0;
             for (int i = 0; i < 49; i++) {
                 float x = cx + (tx[i] * ca - ty[i] * sa) * m, y = cy + (tx[i] * sa + ty[i] * ca) * m;
@@ -420,7 +472,10 @@ float screenFinder(const Img& im, float cx, float cy, float ms) {
             double mv = sv / 49, vv = svv / 49 - mv * mv;
             if (vv < 4.0) continue;
             float r = (float)((stv / 49 - mv * mt) / std::sqrt(vv * (1 - mt * mt)));
-            if (r > best) best = r;
+            if (r > best) {
+                best = r;
+                if (bestScale) *bestScale = sc;
+            }
         }
     }
     return best;
@@ -903,7 +958,7 @@ struct Collected {
     std::vector<float> z;
 };
 
-struct Tried { P2 tl, tr, bl; int ver; };
+struct Tried { P2 tl, tr, bl, br; int ver; };
 struct Ctx {
     Img im;
     Options opt;
@@ -982,14 +1037,15 @@ bool tryVersion(Ctx& c, P2 tl, P2 tr, P2 bl, P2 br, int ver, bool directOnly, Re
     }
     if (directOnly || c.opt.effort <= 0) return false;
     for (const Tried& t : c.tried) {
-        float tol = 1.0f * msPx + 0.5f;
+        float tol = 0.35f * msPx + 0.3f;
         if (t.ver == ver && std::hypot(t.tl.x - tl.x, t.tl.y - tl.y) < tol &&
-            std::hypot(t.tr.x - tr.x, t.tr.y - tr.y) < tol && std::hypot(t.bl.x - bl.x, t.bl.y - bl.y) < tol)
+            std::hypot(t.tr.x - tr.x, t.tr.y - tr.y) < tol && std::hypot(t.bl.x - bl.x, t.bl.y - bl.y) < tol &&
+            std::hypot(t.br.x - br.x, t.br.y - br.y) < 2 * tol)
             return false;
     }
     if (c.heavyBudget <= 0) return false;
     c.heavyBudget -= std::max(1, (N * N) / 4000);  // cost grows with the symbol area
-    c.tried.push_back({tl, tr, bl, ver});
+    c.tried.push_back({tl, tr, bl, br, ver});
 
     float score = refineQuad(im, q, N, tp, msPx);
     TRACE("  v%d refine score %.3f ms %.2f\n", ver, score, msPx);
@@ -1047,7 +1103,7 @@ const FitEntry& finderFit(Ctx& c, const std::vector<Finder>& fs, std::vector<Fit
         if (best < 0 || fits[i].score > fits[best].score) best = (int)i;
         if (fits[i].bin == bin) hit = (int)i;
     }
-    if (best >= 0 && (fits[best].score >= 0.6f || n >= 3)) return fits[best];
+    if (best >= 0 && (fits[best].score >= 0.6f || n >= (blob ? 2 : 3))) return fits[best];
     if (hit >= 0) return fits[hit];
     float len = std::hypot(dx, dy);
     dx /= len; dy /= len;
@@ -1189,7 +1245,41 @@ bool tryTriple(Ctx& c, const std::vector<Finder>& fs, std::vector<FitEntry>& fit
     }
     TRACE(" triple (%.1f,%.1f)(%.1f,%.1f)(%.1f,%.1f) ms %.2f fit %.2f nEst %.1f v%d\n", tl.x, tl.y, tr.x, tr.y,
           bl.x, bl.y, 0.5f * (mu + mv), minFit, nEst, vEst);
-    return tryGeometry(c, tl, tr, bl, br, vEst, -2.0f, res);
+    if (tryGeometry(c, tl, tr, bl, br, vEst, -2.0f, res)) return true;
+    if (c.opt.effort <= 0) return false;
+    // Second opinion on the perspective: homography through the outline
+    // corners of all three finder frames (12 points). The relative size of
+    // the finders carries the foreshortening that three centres cannot.
+    {
+        const int N = vEst * 4 + 17;
+        const float fx[3] = {3.5f, N - 3.5f, 3.5f}, fy[3] = {3.5f, 3.5f, N - 3.5f};
+        P2 mp[12], ip[12];
+        int n = 0;
+        // image coordinates relative to the top-left centre for conditioning
+        for (int i = 0; i < 3; i++)
+            for (int sy = -1; sy <= 1; sy += 2)
+                for (int sx = -1; sx <= 1; sx += 2) {
+                    mp[n] = P2{(fx[i] + 3.5f * sx) / N, (fy[i] + 3.5f * sy) / N};
+                    ip[n] = P2{cen[i].x + 3.5f * (sx * au[i].x + sy * av[i].x) - tl.x,
+                               cen[i].y + 3.5f * (sx * au[i].y + sy * av[i].y) - tl.y};
+                    n++;
+                }
+        double h[8];
+        if (fitHomography(mp, ip, n, h)) {
+            auto map = [&](float mx, float my) {
+                double u = mx / N, v = my / N, w = h[6] * u + h[7] * v + 1;
+                return P2{(float)((h[0] * u + h[1] * v + h[2]) / w) + tl.x, (float)((h[3] * u + h[4] * v + h[5]) / w) + tl.y};
+            };
+            P2 b2 = map(N - 3.5f, N - 3.5f);
+            if (std::hypot(b2.x - br.x, b2.y - br.y) > 0.5f * mu &&
+                std::hypot(b2.x - para.x, b2.y - para.y) < 0.6f * std::max(du, dv)) {
+                TRACE("  12-point perspective: fourth point moved %.1f px\n", std::hypot(b2.x - br.x, b2.y - br.y));
+                if (tryGeometry(c, map(3.5f, 3.5f), map(N - 3.5f, 3.5f), map(3.5f, N - 3.5f), b2, vEst, -2.0f, res))
+                    return true;
+            }
+        }
+    }
+    return false;
 }
 
 // A symbol with one finder pattern hidden (dirt, glare, a sticker): two
@@ -1269,7 +1359,7 @@ void buildTriples(const std::vector<Finder>& f, const std::vector<float>& qual, 
         for (int j = 0; j < n; j++) {
             if (j == a || used[j]) continue;
             float r = f[j].ms / f[a].ms;
-            if (!blob && (r > 1.8f || r < 1 / 1.8f)) continue;
+            if (!blob && (r > 3.2f || r < 1 / 3.2f)) continue;
             float d = std::hypot(f[j].x - f[a].x, f[j].y - f[a].y);
             float nm = d / (0.5f * (f[j].ms + f[a].ms));
             if (!blob && (nm < 9 || nm > 250)) continue;
@@ -1290,12 +1380,12 @@ void buildTriples(const std::vector<Finder>& f, const std::vector<float>& qual, 
                 float vx = f[c].x - f[a].x, vy = f[c].y - f[a].y;
                 float lu = std::hypot(ux, uy), lv = std::hypot(vx, vy);
                 float ratio = std::min(lu, lv) / std::max(lu, lv);
-                if (ratio < 0.5f) continue;
+                if (ratio < 0.4f) continue;
                 float cosang = (ux * vx + uy * vy) / (lu * lv);
-                if (std::fabs(cosang) > 0.5f) continue;
+                if (std::fabs(cosang) > 0.6f) continue;
                 float msMin = std::min(f[a].ms, std::min(f[b].ms, f[c].ms));
                 float msMax = std::max(f[a].ms, std::max(f[b].ms, f[c].ms));
-                if (!blob && msMax > 1.8f * msMin) continue;
+                if (!blob && msMax > 3.2f * msMin) continue;
                 if (ux * vy - uy * vx < 0) std::swap(b, c);
                 float ql = (qual[a] + qual[b] + qual[c]) / 3;
                 float nmod = 0.5f * (lu + lv) / ((f[a].ms + f[b].ms + f[c].ms) / 3);
@@ -1363,6 +1453,26 @@ bool scanAt(Ctx& c, const Img& det, float scale, int binMode, std::vector<Result
         fs[i].x *= inv; fs[i].y *= inv; fs[i].ms *= inv;
     }
     std::vector<FitEntry> fits;
+    if (binMode < 0) {
+        // Blob candidates: keep the few that resemble a (blurred) finder at
+        // some scale, and take over that scale.
+        std::vector<std::pair<float, int>> order;
+        for (size_t i = 0; i < fs.size(); i++) {
+            float bs = 1.0f;
+            float sc = screenFinder(c.im, fs[i].x, fs[i].y, fs[i].ms, true, &bs);
+            if (sc < 0.12f) continue;
+            order.push_back({-sc, (int)i});
+        }
+        std::sort(order.begin(), order.end());
+        if (order.size() > 12) order.resize(12);
+        std::vector<Finder> f2;
+        std::vector<float> q2;
+        for (const auto& o : order) { f2.push_back(fs[o.second]); q2.push_back(std::min(1.0f, -o.first + 0.3f)); }
+        TRACE(" blob screen: %zu of %zu kept\n", f2.size(), fs.size());
+        fs.swap(f2);
+        qual.swap(q2);
+        if (fs.size() < 3) return false;
+    }
     if (crowded) {
         // Textured scenes and dense symbols produce many accidental 1:1:3:1:1
         // hits. Check every candidate against the grey image and keep the
@@ -1405,6 +1515,7 @@ bool scanAt(Ctx& c, const Img& det, float scale, int binMode, std::vector<Result
         for (const Result& r : results)
             if (inside(r, fs[i].x, fs[i].y)) used[i] = 1;
     int maxTry = c.opt.effort == 0 ? 6 : (c.opt.effort == 1 ? 30 : 80);
+    if (binMode < 0) maxTry = 30;  // blob triples are expensive to verify
     if (c.opt.multi) maxTry += 2 * (int)fs.size();
     std::vector<Triple> tr;
     buildTriples(fs, qual, used, binMode < 0, (size_t)maxTry * 6 + 200, tr);
@@ -1460,8 +1571,8 @@ bool scanAt(Ctx& c, const Img& det, float scale, int binMode, std::vector<Result
     return false;
 }
 
-void scanImpl(const Img& im, const Options& opt, std::vector<Result>& results,
-              std::vector<Collected>* collect) {
+void scanCore(const Img& im, const Options& opt, std::vector<Result>& results,
+              std::vector<Collected>* collect, bool pass1Only) {
     results.clear();
     if (!im.d || im.w < 21 || im.h < 21) return;
     Ctx c;
@@ -1481,16 +1592,20 @@ void scanImpl(const Img& im, const Options& opt, std::vector<Result>& results,
     // Noisy input: detect on smoothed copies as well. Strong noise also needs
     // a smoothed base for the pyramid.
     const float noise = estimateNoise(im);
+    const bool wantSmooth = noise >= 5.0f;
     Img smooth{};
-    if (noise >= 5.0f) {
-        boxBlur3(im, den);
-        smooth = den.img();
-        if (noise >= 30.0f) {
-            boxBlur3(smooth, den2);
-            smooth = den2.img();
-            lv[0] = smooth;
+    auto getSmooth = [&]() -> const Img& {  // computed on first use
+        if (!smooth.d) {
+            boxBlur3(im, den);
+            smooth = den.img();
+            if (noise >= 30.0f) {
+                boxBlur3(smooth, den2);
+                smooth = den2.img();
+            }
         }
-    }
+        return smooth;
+    };
+    if (noise >= 30.0f) lv[0] = getSmooth();
     TRACE("noise estimate %.1f\n", noise);
     while (nl < 7 && std::min(lv[nl - 1].w, lv[nl - 1].h) >= 240) {
         downscale2(lv[nl - 1], pyr[nl - 1]);
@@ -1501,20 +1616,47 @@ void scanImpl(const Img& im, const Options& opt, std::vector<Result>& results,
     auto done = [&]() { return !results.empty(); };
 
     // Pass 1: plain run-length detection, coarse to fine.
+    int lastHit = -1;  // finest level that produced a new symbol
+    size_t seen = 0;
     for (int k = nl - 1; k >= 0; k--) {
+        if (results.size() > seen) { lastHit = k + 1; seen = results.size(); }
+        // When looking for all symbols, follow them two octaves below the
+        // level where the last one appeared; anything smaller is left alone.
+        if (lastHit >= 0 && k < lastHit - 2) break;
         if (k == 0 && nl > 1 && opt.effort == 0 && pixels(0) > 2.5e6) break;
-        if (k == 0 && smooth.d && noise < 30.0f) {
+        if (k == 0 && wantSmooth && noise < 30.0f) {
             // full resolution: raw and smoothed, the likelier one first
-            const Img first = noise >= 12.0f ? smooth : im, second = noise >= 12.0f ? im : smooth;
+            const bool smoothFirst = noise >= 12.0f;
             if (done()) {  // looking for further symbols only: one pass, without the noise speckle
-                scanAt(c, noise >= 8.0f ? smooth : im, 1.0f, 0, results);
+                scanAt(c, noise >= 8.0f ? getSmooth() : im, 1.0f, 0, results);
                 continue;
             }
-            if (scanAt(c, first, 1.0f, 0, results)) return;
-            if (!done() && scanAt(c, second, 1.0f, 0, results)) return;
+            if (scanAt(c, smoothFirst ? getSmooth() : im, 1.0f, 0, results)) return;
+            // the second variant only where it is cheap or likely to matter
+            if (!done() && (pixels(0) <= 2.5e6 || noise >= 12.0f) &&
+                scanAt(c, smoothFirst ? im : getSmooth(), 1.0f, 0, results))
+                return;
             continue;
         }
         if (scanAt(c, lv[k], 1.0f / (1 << k), 0, results)) return;
+    }
+    if (pass1Only) return;
+    // Light-on-dark symbols: one plain detection pass on the negative image.
+    if (opt.tryInvert && !done()) {
+        std::vector<uint8_t> neg((size_t)im.w * im.h);
+        for (int y = 0; y < im.h; y++) {
+            const uint8_t* p = im.d + (size_t)y * im.stride;
+            uint8_t* o = neg.data() + (size_t)y * im.w;
+            for (int x = 0; x < im.w; x++) o[x] = (uint8_t)(255 - p[x]);
+        }
+        std::vector<Result> inv;
+        scanCore(Img{neg.data(), im.w, im.h, im.w}, opt, inv, nullptr, true);
+        for (Result& r : inv) {
+            r.inverted = true;
+            bool dup = false;
+            for (const Result& o : results) dup |= sameSymbol(o, r);
+            if (!dup) results.push_back(std::move(r));
+        }
     }
     if (done() || opt.effort <= 0) return;
 
@@ -1534,8 +1676,9 @@ void scanImpl(const Img& im, const Options& opt, std::vector<Result>& results,
     if (scanAt(c, lv[b], bs, 12, results) || done()) return;
     int bb = b;  // heavy blur: blob detector (on at most ~0.7 MP)
     while (bb + 1 < nl && pixels(bb) > 7e5) bb++;
+    c.heavyBudget = c.heavyBudgetInit;  // the blob pass is the one that needs the heavy stages
     if (scanAt(c, lv[bb], 1.0f / (1 << bb), -1, results) || done()) return;
-    if (!smooth.d) {  // sensor noise below the estimate threshold
+    if (!wantSmooth) {  // sensor noise below the estimate threshold
         boxBlur3(lv[b], blur);
         if (scanAt(c, blur.img(), bs, 0, results) || done()) return;
     }
@@ -1543,6 +1686,11 @@ void scanImpl(const Img& im, const Options& opt, std::vector<Result>& results,
         upscale(lv[b], 3, up);
         if (scanAt(c, up.img(), 3.0f * bs, 0, results)) return;
     }
+}
+
+void scanImpl(const Img& im, const Options& opt, std::vector<Result>& results,
+              std::vector<Collected>* collect) {
+    scanCore(im, opt, results, collect, false);
 }
 
 } // namespace
@@ -1664,7 +1812,8 @@ extern "C" {
 fqr_results* fqr_scan(const uint8_t* gray, int width, int height, int stride, int effort, int multi) {
     fqr::Options o;
     o.effort = effort;
-    o.multi = multi != 0;
+    o.multi = (multi & 1) != 0;
+    o.tryInvert = (multi & 2) == 0;
     return new fqr_results{fqr::scan(gray, width, height, stride, o)};
 }
 int fqr_count(const fqr_results* r) { return r ? (int)r->r.size() : 0; }
@@ -1673,11 +1822,12 @@ const uint8_t* fqr_data(const fqr_results* r, int index, int* length) {
     if (length) *length = (int)s.size();
     return (const uint8_t*)s.data();
 }
-void fqr_info(const fqr_results* r, int index, int info[6], float corners[8]) {
+void fqr_info(const fqr_results* r, int index, int info[8], float corners[8]) {
     const fqr::Result& x = r->r[index];
     if (info) {
         info[0] = x.version; info[1] = x.ecLevel; info[2] = x.mask;
         info[3] = x.mirrored; info[4] = x.eci; info[5] = x.framesUsed;
+        info[6] = x.inverted; info[7] = 0;
     }
     if (corners) memcpy(corners, x.corners, sizeof(x.corners));
 }
@@ -1685,7 +1835,8 @@ void fqr_free(fqr_results* r) { delete r; }
 fqr_multiframe* fqr_mf_new(int effort, int multi) {
     fqr::Options o;
     o.effort = effort;
-    o.multi = multi != 0;
+    o.multi = (multi & 1) != 0;
+    o.tryInvert = (multi & 2) == 0;
     return new fqr_multiframe{new fqr::MultiFrameScanner(o)};
 }
 fqr_results* fqr_mf_feed(fqr_multiframe* mf, const uint8_t* gray, int width, int height, int stride) {

@@ -25,6 +25,8 @@ struct Options {
     int effort = 2;
     // false: stop after the first decoded symbol; true: find all symbols
     bool multi = false;
+    // also look for light-on-dark (inverted) symbols when nothing else is found
+    bool tryInvert = true;
 };
 
 struct Result {
@@ -33,6 +35,7 @@ struct Result {
     char ecLevel = 'L';  // 'L','M','Q','H'
     int mask = 0;        // 0..7
     bool mirrored = false;
+    bool inverted = false; // light modules on a dark background
     int eci = -1;        // last ECI assignment seen, -1 if none
     float corners[8] = {0}; // TL, TR, BR, BL (x,y) in image pixels
     int framesUsed = 1;  // >1 when decoded from fused frames
@@ -77,15 +80,16 @@ typedef struct fqr_multiframe fqr_multiframe;
 #define FQR_API __attribute__((visibility("default")))
 #endif
 
+// flags: bit 0 = find all symbols, bit 1 = do not look for inverted symbols
 FQR_API fqr_results* fqr_scan(const uint8_t* gray, int width, int height, int stride,
-                              int effort, int multi);
+                              int effort, int flags);
 FQR_API int fqr_count(const fqr_results* r);
 FQR_API const uint8_t* fqr_data(const fqr_results* r, int index, int* length);
-// info: version, ecLevel (ASCII), mask, mirrored, eci, framesUsed
-FQR_API void fqr_info(const fqr_results* r, int index, int info[6], float corners[8]);
+// info: version, ecLevel (ASCII), mask, mirrored, eci, framesUsed, inverted, reserved
+FQR_API void fqr_info(const fqr_results* r, int index, int info[8], float corners[8]);
 FQR_API void fqr_free(fqr_results* r);
 
-FQR_API fqr_multiframe* fqr_mf_new(int effort, int multi);
+FQR_API fqr_multiframe* fqr_mf_new(int effort, int flags);
 FQR_API fqr_results* fqr_mf_feed(fqr_multiframe* mf, const uint8_t* gray, int width,
                                  int height, int stride);
 FQR_API void fqr_mf_reset(fqr_multiframe* mf);
