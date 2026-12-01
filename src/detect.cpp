@@ -15,6 +15,8 @@ void binarize(const Img& im, std::vector<uint8_t>& bin) {
     const int bw = (w + B - 1) / B, bh = (h + B - 1) / B;
     bin.resize((size_t)w * h);
     std::vector<int> avg((size_t)bw * bh);
+    std::vector<uint8_t> bmin((size_t)bw * bh), bmax((size_t)bw * bh);
+    int maxRange = 0;
     for (int by = 0; by < bh; by++) {
         int y0 = std::min(by * B, std::max(0, h - B));
         int y1 = std::min(y0 + B, h);
@@ -31,18 +33,28 @@ void binarize(const Img& im, std::vector<uint8_t>& bin) {
                     mx = v > mx ? v : mx;
                 }
             }
-            int a = sum / ((y1 - y0) * (x1 - x0));
-            if (mx - mn <= 24) {
-                a = mn / 2;
-                if (by > 0 && bx > 0) {
-                    int nb = (avg[(size_t)(by - 1) * bw + bx] + 2 * avg[(size_t)by * bw + bx - 1] +
-                              avg[(size_t)(by - 1) * bw + bx - 1]) / 4;
-                    if (mn < nb) a = nb;
-                }
-            }
-            avg[(size_t)by * bw + bx] = a;
+            avg[(size_t)by * bw + bx] = sum / ((y1 - y0) * (x1 - x0));
+            bmin[(size_t)by * bw + bx] = (uint8_t)mn;
+            bmax[(size_t)by * bw + bx] = (uint8_t)mx;
+            maxRange = std::max(maxRange, mx - mn);
         }
     }
+    // blocks whose dynamic range is small compared to the image contrast are
+    // treated as flat (suppresses sensor-noise speckle in uniform areas)
+    const int flat = std::min(48, std::max(24, maxRange * 18 / 100));
+    for (int by = 0; by < bh; by++)
+        for (int bx = 0; bx < bw; bx++) {
+            size_t i = (size_t)by * bw + bx;
+            int mn = bmin[i];
+            if (bmax[i] - mn <= flat) {
+                int a = mn / 2;
+                if (by > 0 && bx > 0) {
+                    int nb = (avg[i - bw] + 2 * avg[i - 1] + avg[i - bw - 1]) / 4;
+                    if (mn < nb) a = nb;
+                }
+                avg[i] = a;
+            }
+        }
     std::vector<uint8_t> thr((size_t)bw * bh);
     for (int by = 0; by < bh; by++) {
         int cy = std::min(std::max(by, 2), std::max(bh - 3, 0));
