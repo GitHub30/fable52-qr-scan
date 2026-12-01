@@ -17,26 +17,42 @@ void binarize(const Img& im, std::vector<uint8_t>& bin) {
     std::vector<int> avg((size_t)bw * bh);
     std::vector<uint8_t> bmin((size_t)bw * bh), bmax((size_t)bw * bh);
     int maxRange = 0;
-    for (int by = 0; by < bh; by++) {
-        int y0 = std::min(by * B, std::max(0, h - B));
-        int y1 = std::min(y0 + B, h);
-        for (int bx = 0; bx < bw; bx++) {
-            int x0 = std::min(bx * B, std::max(0, w - B));
-            int x1 = std::min(x0 + B, w);
-            int mn = 255, mx = 0, sum = 0;
-            for (int y = y0; y < y1; y++) {
+    {
+        // column-wise accumulation over the rows of a block row (vectorises),
+        // then a short reduction per block
+        std::vector<uint8_t> cmn(w), cmx(w);
+        std::vector<uint16_t> csum(w);
+        for (int by = 0; by < bh; by++) {
+            int y0 = std::min(by * B, std::max(0, h - B));
+            int y1 = std::min(y0 + B, h);
+            uint8_t* mn = cmn.data();
+            uint8_t* mx = cmx.data();
+            uint16_t* sm = csum.data();
+            const uint8_t* p0 = im.d + (size_t)y0 * im.stride;
+            for (int x = 0; x < w; x++) { mn[x] = p0[x]; mx[x] = p0[x]; sm[x] = p0[x]; }
+            for (int y = y0 + 1; y < y1; y++) {
                 const uint8_t* p = im.d + (size_t)y * im.stride;
-                for (int x = x0; x < x1; x++) {
-                    int v = p[x];
-                    sum += v;
-                    mn = v < mn ? v : mn;
-                    mx = v > mx ? v : mx;
+                for (int x = 0; x < w; x++) {
+                    uint8_t v = p[x];
+                    mn[x] = v < mn[x] ? v : mn[x];
+                    mx[x] = v > mx[x] ? v : mx[x];
+                    sm[x] = (uint16_t)(sm[x] + v);
                 }
             }
-            avg[(size_t)by * bw + bx] = sum / ((y1 - y0) * (x1 - x0));
-            bmin[(size_t)by * bw + bx] = (uint8_t)mn;
-            bmax[(size_t)by * bw + bx] = (uint8_t)mx;
-            maxRange = std::max(maxRange, mx - mn);
+            for (int bx = 0; bx < bw; bx++) {
+                int x0 = std::min(bx * B, std::max(0, w - B));
+                int x1 = std::min(x0 + B, w);
+                int lo = 255, hi = 0, sum = 0;
+                for (int x = x0; x < x1; x++) {
+                    lo = mn[x] < lo ? mn[x] : lo;
+                    hi = mx[x] > hi ? mx[x] : hi;
+                    sum += sm[x];
+                }
+                avg[(size_t)by * bw + bx] = sum / ((y1 - y0) * (x1 - x0));
+                bmin[(size_t)by * bw + bx] = (uint8_t)lo;
+                bmax[(size_t)by * bw + bx] = (uint8_t)hi;
+                maxRange = std::max(maxRange, hi - lo);
+            }
         }
     }
     // blocks whose dynamic range is small compared to the image contrast are
@@ -74,16 +90,16 @@ void binarize(const Img& im, std::vector<uint8_t>& bin) {
             thr[(size_t)by * bw + bx] = (uint8_t)(sum / cnt);
         }
     }
+    std::vector<uint8_t> trow(w);
     for (int y = 0; y < h; y++) {
+        if (y % B == 0 && y / B < bh) {  // expand block thresholds to pixels
+            const uint8_t* t = thr.data() + (size_t)(y / B) * bw;
+            for (int x = 0; x < w; x++) trow[x] = t[x / B];
+        }
         const uint8_t* p = im.d + (size_t)y * im.stride;
         uint8_t* o = bin.data() + (size_t)y * w;
-        const uint8_t* t = thr.data() + (size_t)std::min(y / B, bh - 1) * bw;
-        int x = 0;
-        for (int bx = 0; bx < bw; bx++) {
-            const uint8_t tv = t[bx];
-            int xe = std::min(x + B, w);
-            for (; x < xe; x++) o[x] = p[x] <= tv;
-        }
+        const uint8_t* tr = trow.data();
+        for (int x = 0; x < w; x++) o[x] = p[x] <= tr[x];
     }
 }
 
@@ -295,6 +311,7 @@ void findFindersBlob(const Img& im, std::vector<Finder>& out) {
         if (accu < total - total / 20) p95 = i;
     }
     const float contrast = std::max(16.0f, (float)(p95 - p5));
+    const float darkLimit = p5 + 0.45f * contrast;
     auto boxSum = [&](int x0, int y0, int x1, int y1, int& area) {
         x0 = std::max(0, x0); y0 = std::max(0, y0);
         x1 = std::min(w, x1); y1 = std::min(h, y1);
@@ -307,7 +324,7 @@ void findFindersBlob(const Img& im, std::vector<Finder>& out) {
     std::vector<Peak> peaks;
     std::vector<float> R;
     for (float s = 1.4f; s * 9 < std::min(w, h) && s <= 12.0f; s *= 1.3f) {
-        const int step = std::max(1, (int)(s / 1.6f));
+        const int step = std::max(1, (int)std::lround(s / 1.3f));
         const int gw = w / step, gh = h / step;
         const int rc = std::max(1, (int)std::lround(1.5f * s)), ro = (int)std::lround(4.5f * s);
         R.assign((size_t)gw * gh, -1e9f);
@@ -316,6 +333,7 @@ void findFindersBlob(const Img& im, std::vector<Finder>& out) {
                 int x = gx * step + step / 2, y = gy * step + step / 2;
                 int ac, ao;
                 float cs = boxSum(x - rc, y - rc, x + rc + 1, y + rc + 1, ac);
+                if (cs > darkLimit * ac) continue;  // the core of a finder is dark
                 float os = boxSum(x - ro, y - ro, x + ro + 1, y + ro + 1, ao);
                 if (ao - ac < ac * 4) continue;  // mostly outside the image
                 R[(size_t)gy * gw + gx] = (os - cs) / (ao - ac) - cs / ac;

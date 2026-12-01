@@ -1,6 +1,7 @@
 // Grid registration, soft sampling, deblurring, scan pipeline, multi-frame fusion.
 #include <algorithm>
 #include <cmath>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -833,6 +834,7 @@ struct Ctx {
     std::vector<Collected>* collect = nullptr;
     std::vector<Tried> tried;   // hypotheses that already went through the full pipeline
     int heavyBudget = 0;        // remaining refine + deblur attempts
+    int heavyBudgetInit = 0;
     bool trace = false;
 };
 #define TRACE(...) do { if (c.trace) fprintf(stderr, __VA_ARGS__); } while (0)
@@ -860,6 +862,8 @@ bool tryVersion(Ctx& c, P2 tl, P2 tr, P2 bl, P2 br, int ver, bool directOnly, Re
     }
     Homog H;
     if (!quadToHomog(q, N, H)) return false;
+    // cheap plausibility check before any search or full sampling
+    if (funcScore(im, H, tp, 1) < 0.15f) return false;
     if (ver >= 2) {
         P2 guess, gx, gy;
         H.map(N - 6.5f, N - 6.5f, guess.x, guess.y);
@@ -880,9 +884,6 @@ bool tryVersion(Ctx& c, P2 tl, P2 tr, P2 bl, P2 br, int ver, bool directOnly, Re
             }
         }
     }
-    // cheap plausibility checks before any full sampling
-    float quick = funcScore(im, H, tp, 1);
-    if (quick < 0.15f) return false;
     std::vector<float> samples, z;
     auto finish = [&](const char* stage) {
         memcpy(res.corners, q, sizeof(q));
@@ -910,7 +911,7 @@ bool tryVersion(Ctx& c, P2 tl, P2 tr, P2 bl, P2 br, int ver, bool directOnly, Re
             return false;
     }
     if (c.heavyBudget <= 0) return false;
-    c.heavyBudget--;
+    c.heavyBudget -= std::max(1, (N * N) / 4000);  // cost grows with the symbol area
     c.tried.push_back({tl, tr, bl, ver});
 
     float score = refineQuad(im, q, N, tp, msPx);
@@ -935,8 +936,12 @@ bool tryVersion(Ctx& c, P2 tl, P2 tr, P2 bl, P2 br, int ver, bool directOnly, Re
     Calib cal = calibrate(samples, vi, zcal);
     TRACE("  v%d calib ok %d sigma %.2f residual %.3f\n", ver, cal.ok, cal.sigma, cal.residual);
     const std::vector<float>& zb = cal.ok ? zcal : z;
-    if (cal.ok && decodeDirect(zcal, vi, res)) return finish("calibrated");
-    if (decodeDeblur(zb, vi, cal.sigma, c.opt.effort >= 2 ? 3 : 2, res)) return finish("deblurred");
+    if (cal.ok) {
+        if (decodeDirect(zcal, vi, res)) return finish("calibrated");
+        // deconvolution only pays off when the finders are well explained by a blur model
+        if (cal.sigma > 0.4f && decodeDeblur(zcal, vi, cal.sigma, c.opt.effort >= 2 ? 3 : 2, res))
+            return finish("deblurred");
+    }
     if (c.collect && score > 0.35f) {
         Collected col;
         col.version = ver;
@@ -1081,23 +1086,22 @@ struct Triple { int a, b, c; float score; };
 void buildTriples(const std::vector<Finder>& f, const std::vector<float>& qual, bool blob, std::vector<Triple>& out) {
     out.clear();
     const int n = (int)f.size();
-    for (int i = 0; i < n; i++)
-        for (int j = i + 1; j < n; j++)
-            for (int k = j + 1; k < n; k++) {
-                int id[3] = {i, j, k};
-                float msMin = std::min(f[i].ms, std::min(f[j].ms, f[k].ms));
-                float msMax = std::max(f[i].ms, std::max(f[j].ms, f[k].ms));
-                if (!blob && msMax > 1.8f * msMin) continue;
-                auto d2 = [&](int p, int q) {
-                    float dx = f[p].x - f[q].x, dy = f[p].y - f[q].y;
-                    return dx * dx + dy * dy;
-                };
-                float dij = d2(i, j), dik = d2(i, k), djk = d2(j, k);
-                int a, b, c;  // a opposite the longest side
-                if (djk >= dij && djk >= dik) { a = 0; b = 1; c = 2; }
-                else if (dik >= dij && dik >= djk) { a = 1; b = 0; c = 2; }
-                else { a = 2; b = 0; c = 1; }
-                a = id[a]; b = id[b]; c = id[c];
+    std::vector<int> nb;
+    for (int a = 0; a < n; a++) {
+        // candidates for the two other corners of a symbol whose top-left is a
+        nb.clear();
+        for (int j = 0; j < n; j++) {
+            if (j == a) continue;
+            float r = f[j].ms / f[a].ms;
+            if (!blob && (r > 1.8f || r < 1 / 1.8f)) continue;
+            float d = std::hypot(f[j].x - f[a].x, f[j].y - f[a].y);
+            float nm = d / (0.5f * (f[j].ms + f[a].ms));
+            if (!blob && (nm < 9 || nm > 250)) continue;
+            nb.push_back(j);
+        }
+        for (size_t p = 0; p < nb.size(); p++)
+            for (size_t q = p + 1; q < nb.size(); q++) {
+                int b = nb[p], c = nb[q];
                 float ux = f[b].x - f[a].x, uy = f[b].y - f[a].y;
                 float vx = f[c].x - f[a].x, vy = f[c].y - f[a].y;
                 float lu = std::hypot(ux, uy), lv = std::hypot(vx, vy);
@@ -1105,15 +1109,18 @@ void buildTriples(const std::vector<Finder>& f, const std::vector<float>& qual, 
                 if (ratio < 0.5f) continue;
                 float cosang = (ux * vx + uy * vy) / (lu * lv);
                 if (std::fabs(cosang) > 0.5f) continue;
-                float ms = (f[i].ms + f[j].ms + f[k].ms) / 3;
-                float nmod = 0.5f * (lu + lv) / ms;
-                if (!blob && (nmod < 9 || nmod > 250)) continue;
+                float msMin = std::min(f[a].ms, std::min(f[b].ms, f[c].ms));
+                float msMax = std::max(f[a].ms, std::max(f[b].ms, f[c].ms));
+                if (!blob && msMax > 1.8f * msMin) continue;
                 if (ux * vy - uy * vx < 0) std::swap(b, c);
-                float q = (qual[i] + qual[j] + qual[k]) / 3;
-                float score = (1 - ratio) + std::fabs(cosang) + 1.5f * (1 - q);
+                float ql = (qual[a] + qual[b] + qual[c]) / 3;
+                float nmod = 0.5f * (lu + lv) / ((f[a].ms + f[b].ms + f[c].ms) / 3);
+                // compact, square, well supported triples first
+                float score = (1 - ratio) + std::fabs(cosang) + 1.5f * (1 - ql) + 0.002f * nmod;
                 if (!blob) score += 0.5f * (msMax / msMin - 1);
                 out.push_back({a, b, c, score});
             }
+    }
     std::sort(out.begin(), out.end(), [](const Triple& x, const Triple& y) { return x.score < y.score; });
 }
 
@@ -1132,21 +1139,25 @@ bool sameSymbol(const Result& a, const Result& b) {
 // Returns true if scanning can stop.
 bool scanAt(Ctx& c, const Img& det, float scale, int binMode, std::vector<Result>& results) {
     std::vector<Finder> fs;
+    auto t0 = std::chrono::steady_clock::now();
+    double tBin = 0;
     if (binMode < 0) {
         findFindersBlob(det, fs);
     } else {
         std::vector<uint8_t> bin;
         if (binMode == 0) binarize(det, bin);
         else binarizeMean(det, bin, binMode);
+        tBin = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         findFinders(bin.data(), det.w, det.h, fs);
     }
-    TRACE("scale %.2f bin %d: %zu finders\n", scale, binMode, fs.size());
+    TRACE("scale %.3f bin %d (%dx%d): %zu finders, binarize %.2f ms, total detect %.2f ms\n", scale, binMode, det.w,
+          det.h, fs.size(), tBin, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
     if (c.trace && binMode < 0)
         for (const Finder& f : fs) TRACE("   blob (%.1f,%.1f) s %.2f\n", f.x, f.y, f.ms);
     if (fs.size() < 3) return false;
     // quality: fraction of the expected confirming scan lines (3 modules high)
     auto quality = [](const Finder& f) { return std::min(1.0f, f.count / (2.5f * f.ms)); };
-    const size_t maxF = 40;
+    const size_t maxF = c.opt.multi ? 240 : 40;
     if (fs.size() > maxF) {
         std::partial_sort(fs.begin(), fs.begin() + maxF, fs.end(), [&](const Finder& a, const Finder& b) {
             float qa = quality(a), qb = quality(b);
@@ -1163,20 +1174,37 @@ bool scanAt(Ctx& c, const Img& det, float scale, int binMode, std::vector<Result
     std::vector<Triple> tr;
     buildTriples(fs, qual, binMode < 0, tr);
     std::vector<char> used(fs.size(), 0);
+    // finders that belong to symbols decoded at another scale
+    auto inside = [](const Result& r, float x, float y) {
+        bool pos = false, neg = false;
+        for (int i = 0; i < 4; i++) {
+            int j = (i + 1) & 3;
+            float cr = (r.corners[2 * j] - r.corners[2 * i]) * (y - r.corners[2 * i + 1]) -
+                       (r.corners[2 * j + 1] - r.corners[2 * i + 1]) * (x - r.corners[2 * i]);
+            if (cr > 0) pos = true; else neg = true;
+        }
+        return !(pos && neg);
+    };
+    for (size_t i = 0; i < fs.size(); i++)
+        for (const Result& r : results)
+            if (inside(r, fs[i].x, fs[i].y)) used[i] = 1;
     std::vector<FitEntry> fits;
     int maxTry = c.opt.effort == 0 ? 6 : (c.opt.effort == 1 ? 30 : 80);
+    if (c.opt.multi) maxTry += 4 * (int)fs.size();
     int tries = 0;
     for (const Triple& t : tr) {
         if (used[t.a] || used[t.b] || used[t.c]) continue;
-        if (tries++ >= maxTry && !c.opt.multi) break;
-        if (tries > 400) break;
+        if (tries++ >= maxTry) break;
         Result r;
         if (tryTriple(c, fs, fits, t.a, t.b, t.c, binMode < 0, r)) {
-            used[t.a] = used[t.b] = used[t.c] = 1;
             bool dup = false;
             for (const Result& o : results) dup |= sameSymbol(o, r);
+            for (size_t i = 0; i < fs.size(); i++)
+                if (inside(r, fs[i].x, fs[i].y)) used[i] = 1;
+            used[t.a] = used[t.b] = used[t.c] = 1;
             if (!dup) results.push_back(std::move(r));
             if (!c.opt.multi) return true;
+            c.heavyBudget = c.heavyBudgetInit;  // every further symbol gets a fresh budget
         }
     }
     return false;
@@ -1190,44 +1218,50 @@ void scanImpl(const Img& im, const Options& opt, std::vector<Result>& results,
     c.im = im;
     c.opt = opt;
     c.collect = collect;
-    c.heavyBudget = opt.effort >= 2 ? 12 : 5;
+    c.heavyBudget = c.heavyBudgetInit = opt.effort >= 2 ? 14 : 6;
     c.trace = getenv("FQR_TRACE") != nullptr;
-    const double px = (double)im.w * im.h;
-    Buf half, quarter, up, blur;
-    auto getHalf = [&]() -> const Img { if (half.d.empty()) downscale2(im, half); return half.img(); };
-    auto getQuarter = [&]() -> const Img {
-        if (quarter.d.empty()) { Img h = getHalf(); downscale2(h, quarter); }
-        return quarter.img();
-    };
-    // Large images: detect on a reduced copy first (faster, less noise), decode
-    // always samples the original pixels.
-    if (px >= 6e6) {
-        if (scanAt(c, getQuarter(), 0.25f, 0, results)) return;
-        if (scanAt(c, getHalf(), 0.5f, 0, results)) return;
-        if (opt.effort >= 1 && scanAt(c, im, 1.0f, 0, results)) return;
-        return;
+
+    // Image pyramid. Detection runs on reduced copies (cheap, less noise,
+    // handles very large modules); decoding always samples the original pixels.
+    Buf pyr[6];
+    Img lv[7];
+    int nl = 1;
+    lv[0] = im;
+    while (nl < 7 && std::min(lv[nl - 1].w, lv[nl - 1].h) >= 240) {
+        downscale2(lv[nl - 1], pyr[nl - 1]);
+        lv[nl] = pyr[nl - 1].img();
+        nl++;
     }
-    if (px >= 1.2e6) {
-        if (scanAt(c, getHalf(), 0.5f, 0, results)) return;
-        if (scanAt(c, im, 1.0f, 0, results)) return;
-        if (opt.effort >= 1 && scanAt(c, getQuarter(), 0.25f, 0, results)) return;
-        return;
+    auto pixels = [&](int k) { return (double)lv[k].w * lv[k].h; };
+    auto done = [&]() { return !results.empty(); };
+
+    // Pass 1: plain run-length detection, coarse to fine.
+    for (int k = nl - 1; k >= 0; k--) {
+        if (k == 0 && nl > 1 && opt.effort == 0 && pixels(0) > 2.5e6) break;
+        if (scanAt(c, lv[k], 1.0f / (1 << k), 0, results)) return;
     }
-    if (scanAt(c, im, 1.0f, 0, results)) return;
-    if (opt.effort <= 0) return;
-    if (px <= 1.6e6) {
-        upscale(im, 2, up);
-        if (scanAt(c, up.img(), 2.0f, 0, results)) return;
+    if (done() || opt.effort <= 0) return;
+
+    // Pass 2: robustness strategies on a working level of moderate size.
+    int b = 0;
+    while (b + 1 < nl && pixels(b) > 1.6e6) b++;
+    const float bs = 1.0f / (1 << b);
+    Buf up, blur;
+    if (pixels(b) <= 1.2e6) {  // tiny modules: detect on an enlarged copy
+        upscale(lv[b], 2, up);
+        if (scanAt(c, up.img(), 2.0f * bs, 0, results) || done()) return;
     }
-    if (std::min(im.w, im.h) >= 160 && scanAt(c, getHalf(), 0.5f, 0, results)) return;
     if (opt.effort <= 1) return;
-    if (scanAt(c, im, 1.0f, -1, results)) return;
-    boxBlur3(im, blur);
-    if (scanAt(c, blur.img(), 1.0f, 0, results)) return;
-    if (scanAt(c, im, 1.0f, 12, results)) return;
-    if (px <= 4e5) {
-        upscale(im, 3, up);
-        if (scanAt(c, up.img(), 3.0f, 0, results)) return;
+    int bb = b;  // heavy blur: blob detector (on at most ~0.7 MP)
+    while (bb + 1 < nl && pixels(bb) > 7e5) bb++;
+    for (int k = nl - 1; k >= bb; k--)
+        if (scanAt(c, lv[k], 1.0f / (1 << k), -1, results) || done()) return;
+    boxBlur3(lv[b], blur);  // sensor noise
+    if (scanAt(c, blur.img(), bs, 0, results) || done()) return;
+    if (scanAt(c, lv[b], bs, 12, results) || done()) return;
+    if (pixels(b) <= 4e5) {
+        upscale(lv[b], 3, up);
+        if (scanAt(c, up.img(), 3.0f * bs, 0, results)) return;
     }
 }
 
