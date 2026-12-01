@@ -1016,7 +1016,7 @@ bool tryTriple(Ctx& c, const std::vector<Finder>& fs, std::vector<FitEntry>& fit
         au[i] = a; av[i] = b;
         minFit = std::min(minFit, hit->score);
     }
-    if (minFit < 0.4f) {
+    if (minFit < 0.5f) {
         TRACE(" triple (%.1f,%.1f)(%.1f,%.1f)(%.1f,%.1f) rejected: fit %.2f\n", tl.x, tl.y, tr.x, tr.y, bl.x, bl.y, minFit);
         return false;
     }
@@ -1083,22 +1083,34 @@ bool tryTriple(Ctx& c, const std::vector<Finder>& fs, std::vector<FitEntry>& fit
 struct Triple { int a, b, c; float score; };
 
 // Enumerate plausible finder triples (a = top-left), best first.
-void buildTriples(const std::vector<Finder>& f, const std::vector<float>& qual, bool blob, std::vector<Triple>& out) {
+void buildTriples(const std::vector<Finder>& f, const std::vector<float>& qual, const std::vector<char>& used,
+                  bool blob, size_t keep, std::vector<Triple>& out) {
     out.clear();
     const int n = (int)f.size();
     std::vector<int> nb;
+    std::vector<std::pair<float, int>> cand;
+    const size_t maxNb = n > 64 ? 20 : 64;  // crowded scenes: nearest neighbours only
     for (int a = 0; a < n; a++) {
+        if (used[a]) continue;
         // candidates for the two other corners of a symbol whose top-left is a
-        nb.clear();
+        cand.clear();
         for (int j = 0; j < n; j++) {
-            if (j == a) continue;
+            if (j == a || used[j]) continue;
             float r = f[j].ms / f[a].ms;
             if (!blob && (r > 1.8f || r < 1 / 1.8f)) continue;
             float d = std::hypot(f[j].x - f[a].x, f[j].y - f[a].y);
             float nm = d / (0.5f * (f[j].ms + f[a].ms));
             if (!blob && (nm < 9 || nm > 250)) continue;
-            nb.push_back(j);
+            // rank by support first (true finders are confirmed by many scan
+            // lines), then by distance
+            cand.push_back({d * (1.0f + 20.0f * (1.0f - qual[j])), j});
         }
+        if (cand.size() > maxNb) {
+            std::partial_sort(cand.begin(), cand.begin() + maxNb, cand.end());
+            cand.resize(maxNb);
+        }
+        nb.clear();
+        for (const auto& cd : cand) nb.push_back(cd.second);
         for (size_t p = 0; p < nb.size(); p++)
             for (size_t q = p + 1; q < nb.size(); q++) {
                 int b = nb[p], c = nb[q];
@@ -1116,12 +1128,18 @@ void buildTriples(const std::vector<Finder>& f, const std::vector<float>& qual, 
                 float ql = (qual[a] + qual[b] + qual[c]) / 3;
                 float nmod = 0.5f * (lu + lv) / ((f[a].ms + f[b].ms + f[c].ms) / 3);
                 // compact, square, well supported triples first
-                float score = (1 - ratio) + std::fabs(cosang) + 1.5f * (1 - ql) + 0.002f * nmod;
+                float score = (1 - ratio) + std::fabs(cosang) + 1.5f * (1 - ql) + 0.006f * nmod;
                 if (!blob) score += 0.5f * (msMax / msMin - 1);
                 out.push_back({a, b, c, score});
             }
     }
-    std::sort(out.begin(), out.end(), [](const Triple& x, const Triple& y) { return x.score < y.score; });
+    auto cmp = [](const Triple& x, const Triple& y) { return x.score < y.score; };
+    if (out.size() > keep) {
+        std::partial_sort(out.begin(), out.begin() + keep, out.end(), cmp);
+        out.resize(keep);
+    } else {
+        std::sort(out.begin(), out.end(), cmp);
+    }
 }
 
 bool sameSymbol(const Result& a, const Result& b) {
@@ -1171,8 +1189,6 @@ bool scanAt(Ctx& c, const Img& det, float scale, int binMode, std::vector<Result
         qual[i] = quality(fs[i]);
         fs[i].x *= inv; fs[i].y *= inv; fs[i].ms *= inv;
     }
-    std::vector<Triple> tr;
-    buildTriples(fs, qual, binMode < 0, tr);
     std::vector<char> used(fs.size(), 0);
     // finders that belong to symbols decoded at another scale
     auto inside = [](const Result& r, float x, float y) {
@@ -1188,9 +1204,13 @@ bool scanAt(Ctx& c, const Img& det, float scale, int binMode, std::vector<Result
     for (size_t i = 0; i < fs.size(); i++)
         for (const Result& r : results)
             if (inside(r, fs[i].x, fs[i].y)) used[i] = 1;
-    std::vector<FitEntry> fits;
     int maxTry = c.opt.effort == 0 ? 6 : (c.opt.effort == 1 ? 30 : 80);
-    if (c.opt.multi) maxTry += 4 * (int)fs.size();
+    if (c.opt.multi) maxTry += 2 * (int)fs.size();
+    std::vector<Triple> tr;
+    buildTriples(fs, qual, used, binMode < 0, (size_t)maxTry * 6 + 200, tr);
+    TRACE(" %zu triples, built at %.2f ms\n", tr.size(),
+          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+    std::vector<FitEntry> fits;
     int tries = 0;
     for (const Triple& t : tr) {
         if (used[t.a] || used[t.b] || used[t.c]) continue;
@@ -1207,6 +1227,8 @@ bool scanAt(Ctx& c, const Img& det, float scale, int binMode, std::vector<Result
             c.heavyBudget = c.heavyBudgetInit;  // every further symbol gets a fresh budget
         }
     }
+    TRACE(" %d tries, level done at %.2f ms\n", tries,
+          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
     return false;
 }
 

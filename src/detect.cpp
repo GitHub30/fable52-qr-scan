@@ -209,6 +209,20 @@ void findFinders(const uint8_t* bin, int w, int h, std::vector<Finder>& out) {
     edges.reserve(w + 2);
     struct Acc { double x, y, ms; int n; float rx, ry; int hits; };
     std::vector<Acc> acc;
+    // coarse spatial index over the candidates (textured images can produce thousands)
+    const int CS = 32, gw = w / CS + 1, gh = h / CS + 1;
+    std::vector<std::vector<int>> grid((size_t)gw * gh);
+    const size_t maxAcc = 4000;
+    // visit candidates near (x, y); f returns true to stop
+    auto nearby = [&](float x, float y, float radius, auto&& f) {
+        int x0 = std::max(0, (int)((x - radius) / CS)), x1 = std::min(gw - 1, (int)((x + radius) / CS));
+        int y0 = std::max(0, (int)((y - radius) / CS)), y1 = std::min(gh - 1, (int)((y + radius) / CS));
+        for (int gy = y0; gy <= y1; gy++)
+            for (int gx = x0; gx <= x1; gx++)
+                for (int id : grid[(size_t)gy * gw + gx])
+                    if (f(acc[id])) return true;
+        return false;
+    };
 
     for (int y = 0; y < h; y++) {
         const uint8_t* row = bin + (size_t)y * w;
@@ -238,17 +252,16 @@ void findFinders(const uint8_t* bin, int w, int h, std::vector<Finder>& out) {
             if (!finderRatio(e[1] - e[0], e[2] - e[1], e[3] - e[2], e[4] - e[3], e[5] - e[4], ms))
                 continue;
             float cx = (e[2] + e[3]) * 0.5f;
+            const float fy = y + 0.5f;
             // already known? (cheap rejection of repeated hits)
-            bool known = false;
-            for (Acc& a : acc) {
-                float fx = (float)(a.x / a.n), fy = (float)(a.y / a.n);
-                if (std::fabs(cx - fx) <= a.rx && std::fabs(y + 0.5f - fy) <= a.ry) {
-                    known = true;
-                    a.hits++;
-                    break;
-                }
-            }
-            if (known) continue;
+            if (nearby(cx, fy, ms * 1.5f + 2, [&](Acc& a) {
+                    if (std::fabs(cx - (float)(a.x / a.n)) <= a.rx && std::fabs(fy - (float)(a.y / a.n)) <= a.ry) {
+                        a.hits++;
+                        return true;
+                    }
+                    return false;
+                }))
+                continue;
             int ix = std::min(w - 1, (int)cx);
             int maxRun = (int)(ms * 2.5f) + 3;
             float cv, mv;
@@ -259,20 +272,20 @@ void findFinders(const uint8_t* bin, int w, int h, std::vector<Finder>& out) {
             float ch, mh;
             if (!sc.cross(ix, iy, 1, 0, maxRun, ch, mh)) continue;
             cx = ix + 0.5f + ch;
-            ix = std::min(w - 1, std::max(0, (int)cx));
             float m = (mh + mv) * 0.5f;
-            bool merged = false;
-            for (Acc& a : acc) {
-                float fx = (float)(a.x / a.n), fy = (float)(a.y / a.n);
-                float am = (float)(a.ms / a.n);
-                float lim = std::max(am, m) * 2.0f;
-                if (std::fabs(cx - fx) <= lim && std::fabs(cy - fy) <= lim) {
-                    a.x += cx; a.y += cy; a.ms += m; a.n++; a.hits++;
-                    merged = true;
-                    break;
-                }
-            }
-            if (!merged) acc.push_back({cx, cy, m, 1, m * 1.2f, m * 1.2f, 1});
+            if (nearby(cx, cy, m * 2.0f + 2, [&](Acc& a) {
+                    float lim = std::max((float)(a.ms / a.n), m) * 2.0f;
+                    if (std::fabs(cx - (float)(a.x / a.n)) <= lim && std::fabs(cy - (float)(a.y / a.n)) <= lim) {
+                        a.x += cx; a.y += cy; a.ms += m; a.n++; a.hits++;
+                        return true;
+                    }
+                    return false;
+                }))
+                continue;
+            if (acc.size() >= maxAcc) continue;
+            acc.push_back({cx, cy, m, 1, m * 1.2f, m * 1.2f, 1});
+            int gx = std::min(gw - 1, std::max(0, (int)(cx / CS))), gy = std::min(gh - 1, std::max(0, (int)(cy / CS)));
+            grid[(size_t)gy * gw + gx].push_back((int)acc.size() - 1);
         }
     }
     out.reserve(acc.size());
