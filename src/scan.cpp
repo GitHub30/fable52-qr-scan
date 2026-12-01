@@ -98,6 +98,31 @@ void boxBlur3(const Img& s, Buf& o) {
     }
 }
 
+// Robust estimate of the sensor noise sigma from the absolute Laplacian.
+float estimateNoise(const Img& im) {
+    uint32_t hist[256] = {0};
+    uint32_t n = 0;
+    for (int y = 1; y + 1 < im.h; y += 3) {
+        const uint8_t* p = im.d + (size_t)y * im.stride;
+        for (int x = 1; x + 1 < im.w; x += 3) {
+            int d = 4 * p[x] - p[x - 1] - p[x + 1] - p[x - im.stride] - p[x + im.stride];
+            d = d < 0 ? -d : d;
+            hist[d > 255 ? 255 : d]++;
+            n++;
+        }
+    }
+    // A low percentile instead of the median: in a frame filled by a dense
+    // symbol most pixels sit on edges, but some flat pixels always remain.
+    uint32_t acc = 0;
+    int p20 = 0;
+    for (; p20 < 256; p20++) {
+        acc += hist[p20];
+        if (acc * 5 >= n) break;
+    }
+    // 20th percentile of |N(0,1)| is 0.2533; |L| of pure noise has sigma sqrt(20) * sigma_noise
+    return (p20 + 0.5f) / (0.2533f * 4.4721f);
+}
+
 // --------------------------------------------------------------- homography
 // Maps module coordinates (0..N) to image pixels.
 struct Homog {
@@ -320,7 +345,19 @@ float fitFinder(const Img& im, P2& c, P2& au, P2& av, bool patient = false) {
         return (float)((stv / sw - mv * mt) / std::sqrt(vv * vt));
     };
     float best = score();
-    if (best < 0.1f && !patient) return best;  // nothing finder-like here
+    if (!patient) {
+        // the run-length module size can be off (damage, blur): also screen
+        // a smaller and a larger start scale before giving up
+        float bestScale = 1.0f;
+        for (float sc : {0.77f, 1.3f}) {
+            for (int k = 2; k < 6; k++) p[k] *= sc;
+            float v = score();
+            for (int k = 2; k < 6; k++) p[k] /= sc;
+            if (v > best) { best = v; bestScale = sc; }
+        }
+        for (int k = 2; k < 6; k++) p[k] *= bestScale;
+        if (best < 0.1f) return best;  // nothing finder-like here
+    }
     const float steps[4] = {0.5f, 0.25f, 0.12f, 0.06f};
     for (int lv = 0; lv < 4; lv++) {
         if (lv == 2) {
@@ -346,6 +383,46 @@ float fitFinder(const Img& im, P2& c, P2& au, P2& av, bool patient = false) {
     c = P2{p[0], p[1]};
     au = P2{p[2], p[3]};
     av = P2{p[4], p[5]};
+    return best;
+}
+
+// Quick finder check without any optimisation: best template correlation
+// over a few orientations and scales around the run-length estimate.
+float screenFinder(const Img& im, float cx, float cy, float ms) {
+    static float tx[49], ty[49], tt[49];
+    static bool init = false;
+    if (!init) {
+        int n = 0;
+        for (int dy = -3; dy <= 3; dy++)
+            for (int dx = -3; dx <= 3; dx++) {
+                int d = std::max(std::abs(dx), std::abs(dy));
+                tx[n] = (float)dx; ty[n] = (float)dy;
+                tt[n] = d == 2 ? -1.0f : 1.0f;
+                n++;
+            }
+        init = true;
+    }
+    float best = -1;
+    for (int o = 0; o < 4; o++) {
+        float ang = o * 0.3926991f;  // 22.5 degree steps cover the 90 degree symmetry
+        float ca = std::cos(ang), sa = std::sin(ang);
+        // run lengths are measured along the image axes: m = ms * max(|cos|, |sin|)
+        float m0 = ms * std::max(std::fabs(ca), std::fabs(sa));
+        for (float sc : {0.8f, 1.0f, 1.25f}) {
+            float m = m0 * sc;
+            double sv = 0, svv = 0, stv = 0;
+            for (int i = 0; i < 49; i++) {
+                float x = cx + (tx[i] * ca - ty[i] * sa) * m, y = cy + (tx[i] * sa + ty[i] * ca) * m;
+                float v = 255.0f - bil(im, x, y);
+                sv += v; svv += v * v; stv += v * tt[i];
+            }
+            const double mt = (33.0 - 16.0) / 49.0;
+            double mv = sv / 49, vv = svv / 49 - mv * mv;
+            if (vv < 4.0) continue;
+            float r = (float)((stv / 49 - mv * mt) / std::sqrt(vv * (1 - mt * mt)));
+            if (r > best) best = r;
+        }
+    }
     return best;
 }
 
@@ -834,6 +911,7 @@ struct Ctx {
     std::vector<Tried> tried;   // hypotheses that already went through the full pipeline
     int heavyBudget = 0;        // remaining refine + deblur attempts
     int heavyBudgetInit = 0;
+    bool allowPairs = false;    // also try symbols with a hidden finder (second pass)
     bool trace = false;
 };
 #define TRACE(...) do { if (c.trace) fprintf(stderr, __VA_ARGS__); } while (0)
@@ -955,16 +1033,115 @@ bool tryVersion(Ctx& c, P2 tl, P2 tr, P2 bl, P2 br, int ver, bool directOnly, Re
 
 struct FitEntry { int finder, bin; P2 c, au, av; float score; };
 
+// Local affine frame of finder `idx`, started with the u axis along (dx, dy).
+// A converged fit does not depend on the orientation it was started from, so
+// good fits are shared; poor ones are retried from at most three orientations.
+const FitEntry& finderFit(Ctx& c, const std::vector<Finder>& fs, std::vector<FitEntry>& fits, int idx, float dx,
+                          float dy, bool blob) {
+    const float PI = 3.14159265f;
+    int bin = (int)std::floor((std::atan2(dy, dx) + PI) / (PI / 12)) % 6;  // 15 degree bins mod 90
+    int hit = -1, best = -1, n = 0;
+    for (size_t i = 0; i < fits.size(); i++) {
+        if (fits[i].finder != idx) continue;
+        n++;
+        if (best < 0 || fits[i].score > fits[best].score) best = (int)i;
+        if (fits[i].bin == bin) hit = (int)i;
+    }
+    if (best >= 0 && (fits[best].score >= 0.6f || n >= 3)) return fits[best];
+    if (hit >= 0) return fits[hit];
+    float len = std::hypot(dx, dy);
+    dx /= len; dy /= len;
+    auto start = [&](float scale) {
+        FitEntry t;
+        t.finder = idx; t.bin = bin;
+        t.c = P2{fs[idx].x, fs[idx].y};
+        // the run-length module size is measured along the image axes
+        float fm = fs[idx].ms * scale * std::max(std::fabs(dx), std::fabs(dy));
+        t.au = P2{dx * fm, dy * fm};
+        t.av = P2{-t.au.y, t.au.x};
+        t.score = 0;
+        return t;
+    };
+    FitEntry e;
+    if (!blob) {
+        e = start(1.0f);
+        e.score = fitFinder(c.im, e.c, e.au, e.av);
+    } else {
+        // blob detections carry only a coarse scale: fit from several
+        static const float scales[4] = {1.0f, 1.5f, 2.2f, 0.7f};
+        e.score = -1;
+        for (int k = 0; k < 4; k++) {
+            FitEntry t = start(scales[k]);
+            t.score = fitFinder(c.im, t.c, t.au, t.av, true);
+            if (t.score > e.score) e = t;
+            if (e.score > 0.7f) break;
+        }
+    }
+    fits.push_back(e);
+    return fits.back();
+}
+
+// pick the frame axis closest to direction (dx, dy), pointing the same way
+inline P2 axisAlong(const FitEntry& f, float dx, float dy) {
+    P2 a = f.au, b = f.av;
+    if (std::fabs(a.x * dx + a.y * dy) < std::fabs(b.x * dx + b.y * dy)) a = b;
+    if (a.x * dx + a.y * dy < 0) a = P2{-a.x, -a.y};
+    return a;
+}
+
+// Decode attempts for a registered geometry: finder centres tl/tr/bl, the
+// predicted position `br` of module (N-3.5, N-3.5) and a version estimate.
+// Versions are ranked by how well the timing patterns fit.
+bool tryGeometry(Ctx& c, P2 tl, P2 tr, P2 bl, P2 br, int vEst, float minTiming, Result& res) {
+    const Img& im = c.im;
+    struct VC { int ver; float score; };
+    VC vc[5];
+    int nv = 0;
+    float bestTiming = -1;
+    for (int d = -2; d <= 2; d++) {
+        int ver = vEst + d;
+        if (ver < 1 || ver > 40) continue;
+        int N = ver * 4 + 17;
+        const TPts& tp = templatePts(ver);
+        float q[8];
+        const P2 mp[4] = {{3.5f, 3.5f}, {N - 3.5f, 3.5f}, {3.5f, N - 3.5f}, {N - 3.5f, N - 3.5f}};
+        const P2 ip[4] = {tl, tr, bl, br};
+        Homog H;
+        if (!quadFromPoints(mp, ip, N, q) || !quadToHomog(q, N, H)) continue;
+        float sc = templateScore(im, H, tp.tx.data(), tp.ty.data(), tp.tt.data(), nullptr, (int)tp.tx.size(), 1);
+        bestTiming = std::max(bestTiming, sc);
+        sc += d == 0 ? 0.12f : (std::abs(d) == 1 ? 0.04f : 0.0f);
+        vc[nv++] = {ver, sc};
+    }
+    if (bestTiming < minTiming) return false;
+    for (int i = 1; i < nv; i++)
+        for (int j = i; j > 0 && vc[j].score > vc[j - 1].score; j--) std::swap(vc[j], vc[j - 1]);
+    int maxTry = c.opt.effort == 0 ? 1 : (c.opt.effort == 1 ? 2 : 3);
+    int tried[8], nt = 0, hint = 0;
+    for (int i = 0; i < nv && i < maxTry; i++) {
+        tried[nt++] = vc[i].ver;
+        if (tryVersion(c, tl, tr, bl, br, vc[i].ver, false, res, hint)) return true;
+        if (hint) {
+            bool seen = false;
+            for (int k = 0; k < nt; k++) seen |= tried[k] == hint;
+            if (!seen) {
+                int h2 = 0;
+                tried[nt++] = hint;
+                if (tryVersion(c, tl, tr, bl, br, hint, false, res, h2)) return true;
+            }
+        }
+    }
+    return false;
+}
+
 // Decode attempt for a finder triple (indices a = top-left, b = top-right,
 // c = bottom-left into fs).
 bool tryTriple(Ctx& c, const std::vector<Finder>& fs, std::vector<FitEntry>& fits, int ia, int ib, int ic,
                bool blob, Result& res) {
-    const Img& im = c.im;
     P2 tl{fs[ia].x, fs[ia].y}, tr{fs[ib].x, fs[ib].y}, bl{fs[ic].x, fs[ic].y};
     float ms = (fs[ia].ms + fs[ib].ms + fs[ic].ms) / 3;
     float ux = tr.x - tl.x, uy = tr.y - tl.y, vx = bl.x - tl.x, vy = bl.y - tl.y;
     float du = std::hypot(ux, uy), dv = std::hypot(vx, vy);
-    // the run-length module size is measured along image axes
     float m = ms * std::max(std::fabs(ux), std::fabs(uy)) / du;
     int hint = 0;
     // Stage A: cheapest possible attempt (parallelogram, nominal version).
@@ -974,65 +1151,16 @@ bool tryTriple(Ctx& c, const std::vector<Finder>& fs, std::vector<FitEntry>& fit
         P2 para{tr.x + bl.x - tl.x, tr.y + bl.y - tl.y};
         if (tryVersion(c, tl, tr, bl, para, vA, true, res, hint)) return true;
     }
-    // Stage B: local affine frame of every finder (precise centres and
-    // module vectors), cached per finder and orientation.
-    float ang = std::atan2(uy, ux);
-    int bin = (int)std::floor((ang + 3.14159265f) / (3.14159265f / 12)) % 6;  // 15 degree bins mod 90
+    // Stage B: local affine frame of every finder (precise centres and module vectors).
     const int idx[3] = {ia, ib, ic};
     P2 cen[3], au[3], av[3];
     float minFit = 1;
     for (int i = 0; i < 3; i++) {
-        // A converged fit does not depend on the orientation it was started
-        // from, so good fits are shared between triples; poor ones are retried
-        // from at most two start orientations.
-        const FitEntry* hit = nullptr;
-        const FitEntry* bestE = nullptr;
-        int nEntries = 0;
-        for (const FitEntry& e : fits) {
-            if (e.finder != idx[i]) continue;
-            nEntries++;
-            if (!bestE || e.score > bestE->score) bestE = &e;
-            if (e.bin == bin) hit = &e;
-        }
-        if (bestE && (bestE->score >= 0.6f || nEntries >= 3)) hit = bestE;
-        if (!hit) {
-            auto start = [&](float scale) {
-                FitEntry t;
-                t.finder = idx[i]; t.bin = bin;
-                t.c = P2{fs[idx[i]].x, fs[idx[i]].y};
-                float fm = fs[idx[i]].ms * scale * std::max(std::fabs(ux), std::fabs(uy)) / du;
-                t.au = P2{ux / du * fm, uy / du * fm};
-                t.av = P2{-t.au.y, t.au.x};
-                if (ux * vy - uy * vx < 0) t.av = P2{-t.av.x, -t.av.y};
-                t.score = 0;
-                return t;
-            };
-            FitEntry e;
-            if (!blob) {
-                e = start(1.0f);
-                e.score = fitFinder(im, e.c, e.au, e.av);
-            } else {
-                // blob detections carry only a coarse scale: fit from several
-                static const float scales[4] = {1.0f, 1.5f, 2.2f, 0.7f};
-                e.score = -1;
-                for (int k = 0; k < 4; k++) {
-                    FitEntry t = start(scales[k]);
-                    t.score = fitFinder(im, t.c, t.au, t.av, true);
-                    if (t.score > e.score) e = t;
-                    if (e.score > 0.7f) break;
-                }
-            }
-            fits.push_back(e);
-            hit = &fits.back();
-        }
-        cen[i] = hit->c;
-        // orient the cached axes along this triple's u and v
-        P2 a = hit->au, b = hit->av;
-        if (std::fabs(a.x * ux + a.y * uy) < std::fabs(b.x * ux + b.y * uy)) std::swap(a, b);
-        if (a.x * ux + a.y * uy < 0) a = P2{-a.x, -a.y};
-        if (b.x * vx + b.y * vy < 0) b = P2{-b.x, -b.y};
-        au[i] = a; av[i] = b;
-        minFit = std::min(minFit, hit->score);
+        const FitEntry& f = finderFit(c, fs, fits, idx[i], ux, uy, blob);
+        cen[i] = f.c;
+        au[i] = axisAlong(f, ux, uy);
+        av[i] = axisAlong(f, vx, vy);
+        minFit = std::min(minFit, f.score);
     }
     if (minFit < (blob ? 0.4f : 0.5f)) {
         TRACE(" triple (%.1f,%.1f)(%.1f,%.1f)(%.1f,%.1f) rejected: fit %.2f\n", tl.x, tl.y, tr.x, tr.y, bl.x, bl.y, minFit);
@@ -1061,39 +1189,65 @@ bool tryTriple(Ctx& c, const std::vector<Finder>& fs, std::vector<FitEntry>& fit
     }
     TRACE(" triple (%.1f,%.1f)(%.1f,%.1f)(%.1f,%.1f) ms %.2f fit %.2f nEst %.1f v%d\n", tl.x, tl.y, tr.x, tr.y,
           bl.x, bl.y, 0.5f * (mu + mv), minFit, nEst, vEst);
-    struct VC { int ver; float score; };
-    VC vc[5];
-    int nv = 0;
-    for (int d = -2; d <= 2; d++) {
-        int ver = vEst + d;
-        if (ver < 1 || ver > 40) continue;
-        int N = ver * 4 + 17;
-        const TPts& tp = templatePts(ver);
-        float q[8];
-        const P2 mp[4] = {{3.5f, 3.5f}, {N - 3.5f, 3.5f}, {3.5f, N - 3.5f}, {N - 3.5f, N - 3.5f}};
-        const P2 ip[4] = {tl, tr, bl, br};
-        Homog H;
-        if (!quadFromPoints(mp, ip, N, q) || !quadToHomog(q, N, H)) continue;
-        float sc = templateScore(im, H, tp.tx.data(), tp.ty.data(), tp.tt.data(), nullptr, (int)tp.tx.size(), 1);
-        sc += d == 0 ? 0.12f : (std::abs(d) == 1 ? 0.04f : 0.0f);
-        vc[nv++] = {ver, sc};
-    }
-    for (int i = 1; i < nv; i++)
-        for (int j = i; j > 0 && vc[j].score > vc[j - 1].score; j--) std::swap(vc[j], vc[j - 1]);
-    int maxTry = c.opt.effort == 0 ? 1 : (c.opt.effort == 1 ? 2 : 3);
-    int tried[8], nt = 0;
-    for (int i = 0; i < nv && i < maxTry; i++) {
-        tried[nt++] = vc[i].ver;
-        if (tryVersion(c, tl, tr, bl, br, vc[i].ver, false, res, hint)) return true;
-        if (hint) {
-            bool seen = false;
-            for (int k = 0; k < nt; k++) seen |= tried[k] == hint;
-            if (!seen) {
-                int h2 = 0;
-                tried[nt++] = hint;
-                if (tryVersion(c, tl, tr, bl, br, hint, false, res, h2)) return true;
-            }
+    return tryGeometry(c, tl, tr, bl, br, vEst, -2.0f, res);
+}
+
+// A symbol with one finder pattern hidden (dirt, glare, a sticker): two
+// finders with their local frames still fix the grid. The pair is either one
+// side of the symbol or its TR-BL diagonal; each reading predicts where the
+// hidden finder would be.
+bool tryPair(Ctx& c, const std::vector<Finder>& fs, std::vector<FitEntry>& fits, int ia, int ib, Result& res) {
+    float dx = fs[ib].x - fs[ia].x, dy = fs[ib].y - fs[ia].y;
+    const FitEntry* fa = &finderFit(c, fs, fits, ia, dx, dy, false);
+    if (fa->score < 0.6f) fa = &finderFit(c, fs, fits, ia, dx - dy, dx + dy, false);  // start 45 degrees off
+    TRACE(" pair (%.1f,%.1f)-(%.1f,%.1f) fit A %.2f\n", fs[ia].x, fs[ia].y, fs[ib].x, fs[ib].y, fa->score);
+    if (fa->score < 0.6f) return false;
+    FitEntry A = *fa;
+    const FitEntry* fb = &finderFit(c, fs, fits, ib, A.au.x, A.au.y, false);
+    if (fb->score < 0.6f) return false;
+    FitEntry B = *fb;
+    dx = B.c.x - A.c.x; dy = B.c.y - A.c.y;
+    // offset of B in A's frame, in modules
+    float det = A.au.x * A.av.y - A.au.y * A.av.x;
+    if (std::fabs(det) < 1e-6f) return false;
+    float al = (dx * A.av.y - dy * A.av.x) / det, be = (A.au.x * dy - A.au.y * dx) / det;
+    float aa = std::fabs(al), ab = std::fabs(be);
+    TRACE("  fit B %.2f offset %.1f, %.1f modules\n", B.score, al, be);
+    struct Hyp { P2 tl, tr, bl; float n; };
+    Hyp hyp[4];
+    int nh = 0;
+    auto add = [&](P2 tl, P2 p, P2 q, float n) {  // order p, q so that the symbol is not mirrored
+        float cr = (p.x - tl.x) * (q.y - tl.y) - (p.y - tl.y) * (q.x - tl.x);
+        hyp[nh++] = cr > 0 ? Hyp{tl, p, q, n} : Hyp{tl, q, p, n};
+    };
+    if (std::min(aa, ab) < 0.12f * std::max(aa, ab)) {
+        // side of the symbol: the hidden finder is across from A or from B, on either side
+        float n = std::max(aa, ab);
+        P2 w = aa > ab ? A.av : A.au;       // module vector perpendicular to the side at A
+        P2 wb = axisAlong(B, w.x, w.y);     // same direction in B's frame
+        for (int s = -1; s <= 1; s += 2) {
+            P2 ma{A.c.x + s * n * w.x, A.c.y + s * n * w.y};
+            P2 mb{B.c.x + s * n * wb.x, B.c.y + s * n * wb.y};
+            add(A.c, B.c, ma, n);
+            add(B.c, A.c, mb, n);
         }
+    } else if (std::min(aa, ab) > 0.8f * std::max(aa, ab)) {
+        // diagonal: A and B are top-right and bottom-left
+        float n = 0.5f * (aa + ab);
+        add(P2{A.c.x + al * A.au.x, A.c.y + al * A.au.y}, A.c, B.c, n);
+        add(P2{A.c.x + be * A.av.x, A.c.y + be * A.av.y}, A.c, B.c, n);
+    } else {
+        return false;
+    }
+    for (int i = 0; i < nh; i++) {
+        const Hyp& h = hyp[i];
+        int vEst = (int)std::lround((h.n + 7 - 17) / 4);
+        if (vEst < 1 || vEst > 40) continue;
+        P2 br{h.tr.x + h.bl.x - h.tl.x, h.tr.y + h.bl.y - h.tl.y};
+        TRACE(" pair hypothesis (%.1f,%.1f)(%.1f,%.1f)(%.1f,%.1f) n %.1f\n", h.tl.x, h.tl.y, h.tr.x, h.tr.y, h.bl.x,
+              h.bl.y, h.n);
+        // the timing patterns must support the hypothesis before any heavy work
+        if (tryGeometry(c, h.tl, h.tr, h.bl, br, vEst, 0.35f, res)) return true;
     }
     return false;
 }
@@ -1190,10 +1344,11 @@ bool scanAt(Ctx& c, const Img& det, float scale, int binMode, std::vector<Result
           det.h, fs.size(), tBin, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
     if (c.trace && binMode < 0)
         for (const Finder& f : fs) TRACE("   blob (%.1f,%.1f) s %.2f\n", f.x, f.y, f.ms);
-    if (fs.size() < 3) return false;
+    if (fs.size() < 2) return false;
     // quality: fraction of the expected confirming scan lines (3 modules high)
     auto quality = [](const Finder& f) { return std::min(1.0f, f.count / (2.5f * f.ms)); };
-    const size_t maxF = c.opt.multi ? 240 : 40;
+    const bool crowded = binMode >= 0 && fs.size() > 24;
+    const size_t maxF = (c.opt.multi || crowded) ? 240 : 40;
     if (fs.size() > maxF) {
         std::partial_sort(fs.begin(), fs.begin() + maxF, fs.end(), [&](const Finder& a, const Finder& b) {
             float qa = quality(a), qb = quality(b);
@@ -1206,6 +1361,33 @@ bool scanAt(Ctx& c, const Img& det, float scale, int binMode, std::vector<Result
     for (size_t i = 0; i < fs.size(); i++) {
         qual[i] = quality(fs[i]);
         fs[i].x *= inv; fs[i].y *= inv; fs[i].ms *= inv;
+    }
+    std::vector<FitEntry> fits;
+    if (crowded) {
+        // Textured scenes and dense symbols produce many accidental 1:1:3:1:1
+        // hits. Check every candidate against the grey image and keep the
+        // convincing ones.
+        std::vector<Finder> keepF;
+        std::vector<float> keepQ;
+        for (size_t i = 0; i < fs.size(); i++) {
+            float sc = screenFinder(c.im, fs[i].x, fs[i].y, fs[i].ms);
+            if (sc < 0.4f) continue;
+            keepF.push_back(fs[i]);
+            keepQ.push_back(std::min(1.0f, sc * qual[i] + 0.2f));
+        }
+        TRACE(" crowded: %zu of %zu candidates pass the template check\n", keepF.size(), fs.size());
+        fs.swap(keepF);
+        qual.swap(keepQ);
+        if (fs.size() < 2) return false;
+        if (!c.opt.multi && fs.size() > 40) {  // keep the best supported
+            std::vector<int> order(fs.size());
+            for (size_t i = 0; i < order.size(); i++) order[i] = (int)i;
+            std::sort(order.begin(), order.end(), [&](int x, int y) { return fs[x].count > fs[y].count; });
+            order.resize(40);
+            std::vector<Finder> f2; std::vector<float> q2;
+            for (int o : order) { f2.push_back(fs[o]); q2.push_back(qual[o]); }
+            fs.swap(f2); qual.swap(q2);
+        }
     }
     std::vector<char> used(fs.size(), 0);
     // finders that belong to symbols decoded at another scale
@@ -1228,7 +1410,6 @@ bool scanAt(Ctx& c, const Img& det, float scale, int binMode, std::vector<Result
     buildTriples(fs, qual, used, binMode < 0, (size_t)maxTry * 6 + 200, tr);
     TRACE(" %zu triples, built at %.2f ms\n", tr.size(),
           std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
-    std::vector<FitEntry> fits;
     int tries = 0;
     for (const Triple& t : tr) {
         if (used[t.a] || used[t.b] || used[t.c]) continue;
@@ -1247,6 +1428,35 @@ bool scanAt(Ctx& c, const Img& det, float scale, int binMode, std::vector<Result
     }
     TRACE(" %d tries, level done at %.2f ms\n", tries,
           std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+    // Symbols with a hidden finder: pairs of well supported finders.
+    if (c.opt.effort >= 1 && binMode >= 0 && c.allowPairs) {
+        std::vector<int> good;
+        for (size_t i = 0; i < fs.size(); i++)
+            if (!used[i] && qual[i] >= 0.5f && fs[i].ms * scale >= 1.5f) good.push_back((int)i);
+        std::sort(good.begin(), good.end(), [&](int a, int b) { return fs[a].count > fs[b].count; });
+        if (good.size() > 6) good.resize(6);
+        if (c.trace)
+            for (size_t i = 0; i < fs.size(); i++)
+                TRACE("   finder (%.1f,%.1f) ms %.2f count %d q %.2f used %d\n", fs[i].x, fs[i].y, fs[i].ms, fs[i].count, qual[i], used[i]);
+        for (size_t i = 0; i < good.size(); i++)
+            for (size_t j = i + 1; j < good.size(); j++) {
+                int a = good[i], b = good[j];
+                if (used[a] || used[b]) continue;
+                float r = fs[a].ms / fs[b].ms;
+                if (r > 1.6f || r < 1 / 1.6f) continue;
+                Result r2;
+                if (tryPair(c, fs, fits, a, b, r2)) {
+                    bool dup = false;
+                    for (const Result& o : results) dup |= sameSymbol(o, r2);
+                    for (size_t k = 0; k < fs.size(); k++)
+                        if (inside(r2, fs[k].x, fs[k].y)) used[k] = 1;
+                    used[a] = used[b] = 1;
+                    if (!dup) results.push_back(std::move(r2));
+                    if (!c.opt.multi) return true;
+                    c.heavyBudget = c.heavyBudgetInit;
+                }
+            }
+    }
     return false;
 }
 
@@ -1260,13 +1470,25 @@ void scanImpl(const Img& im, const Options& opt, std::vector<Result>& results,
     c.collect = collect;
     c.heavyBudget = c.heavyBudgetInit = opt.effort >= 2 ? 14 : 6;
     c.trace = getenv("FQR_TRACE") != nullptr;
+    c.allowPairs = opt.effort >= 1;
 
     // Image pyramid. Detection runs on reduced copies (cheap, less noise,
     // handles very large modules); decoding always samples the original pixels.
-    Buf pyr[6];
+    Buf pyr[6], den, den2;
     Img lv[7];
     int nl = 1;
     lv[0] = im;
+    // Noisy input: detect on a smoothed copy (the pyramid is built from it too).
+    const float noise = estimateNoise(im);
+    if (noise >= 6.0f) {
+        boxBlur3(im, den);
+        lv[0] = den.img();
+        if (noise >= 30.0f) {
+            boxBlur3(lv[0], den2);
+            lv[0] = den2.img();
+        }
+    }
+    TRACE("noise estimate %.1f\n", noise);
     while (nl < 7 && std::min(lv[nl - 1].w, lv[nl - 1].h) >= 240) {
         downscale2(lv[nl - 1], pyr[nl - 1]);
         lv[nl] = pyr[nl - 1].img();
@@ -1287,6 +1509,8 @@ void scanImpl(const Img& im, const Options& opt, std::vector<Result>& results,
     while (b + 1 < nl && pixels(b) > 1.6e6) b++;
     const float bs = 1.0f / (1 << b);
     Buf up, blur;
+    if (noise >= 6.0f && scanAt(c, im, 1.0f, 0, results)) return;  // in case smoothing hurt
+    if (done()) return;
     if (pixels(b) <= 1.2e6) {  // tiny modules: detect on an enlarged copy
         upscale(lv[b], 2, up);
         if (scanAt(c, up.img(), 2.0f * bs, 0, results) || done()) return;
