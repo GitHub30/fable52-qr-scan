@@ -78,14 +78,17 @@ if os.path.exists(p):
     print("## Multi-frame (success within the first K frames, %)\n")
     for ci, cname in enumerate(j["conditions"]):
         rs = [r for r in j["rows"] if r["cond"] == ci]
-        names = ["fqr-multiframe"] + [n for n in rs[0]["first"] if n != "fqr-multiframe"]
+        fus = [n for n in ("fqr-multiframe", "neonqr-multiframe") if n in rs[0]["first"]]
+        names = fus + [n for n in rs[0]["first"] if n not in fus]
         label = {n: n + ", best single frame" for n in names}
         label["fqr-multiframe"] = "fqr MultiFrameScanner (fusion)"
+        label["neonqr-multiframe"] = "neonqr MultiFrameScanner (fusion)"
         rows = [[label[nm]] + [f"{sum(1 for r in rs if 0 <= r['first'][nm] < k) / len(rs) * 100:.0f}" for k in j["ks"]]
                 for nm in names]
         print(f"**{cname}** (n = {len(rs)})\n")
         print(table(["decoder"] + [f"K={k}" for k in j["ks"]], rows) + "\n")
-    print(f"Misreads by the multi-frame scanner: {sum(r['mf_misread'] for r in j['rows'])}\n")
+    print(f"Misreads by the multi-frame scanners: fqr {sum(r['mf_misread'] for r in j['rows'])}, "
+          f"neonqr {sum(r.get('neon_mf_misread', 0) for r in j['rows'])}\n")
 
 p = os.path.join(d, "speed.json")
 if os.path.exists(p):
@@ -153,3 +156,38 @@ if os.path.exists(p):
         sel = lambda r, c=c, l=worst: r["category"] == c and r["level"] == l
         out.append([f"{c} / {worst.strip()}"] + bold_best([rate(k, sel) for k in names], lambda v: f"{v:.1f}"))
     print(table(["level"] + names, out) + "\n")
+
+p = os.path.join(d, "neonsuite.json")
+if os.path.exists(p):
+    rows = json.load(open(p))
+    cats = []
+    for r in rows:
+        if r["category"] not in cats:
+            cats.append(r["category"])
+    single = [c for c in cats if not any(" " in k for k in next(r for r in rows if r["category"] == c)["res"])]
+    names = cols(next(r for r in rows if r["category"] == single[0])["res"])
+    print("## Stress suite of gemini4-neon-qr-scan (\"Suite A\", cases read out of 20)\n")
+    out = []
+    tot = {k: 0 for k in names}
+    for c in single:
+        rs = [r for r in rows if r["category"] == c]
+        got = [sum(r["res"][k]["ok"] for r in rs) for k in names]
+        for k, g in zip(names, got):
+            tot[k] += g
+        out.append([c] + bold_best(got, str))
+    n = sum(1 for r in rows if r["category"] in single)
+    out.append([f"**total (of {n})**"] + bold_best([tot[k] for k in names], str))
+    out.append(["median ms / image"] + bold_best(
+        [statistics.median(r["res"][k]["ms"] for r in rows if r["category"] in single) for k in names],
+        lambda v: f"{v:.2f}", hi=False))
+    out.append(["misreads"] + [str(sum(r["res"][k]["bad"] for r in rows if r["category"] in single)) for k in names])
+    print(table(["category"] + names, out) + "\n")
+    for c in cats:
+        if c in single:
+            continue
+        rs = [r for r in rows if r["category"] == c]
+        keys = sorted(rs[0]["res"], key=lambda k: (0 if "MultiFrame" in k else 1, k))
+        out = [[k, f"{sum(r['res'][k]['ok'] for r in rs)}/{len(rs)}", str(sum(r['res'][k]['bad'] for r in rs)),
+                f"{statistics.median(r['res'][k]['ms'] for r in rs):.1f}"] for k in keys]
+        print(f"**{c}** (10 frames per case)\n")
+        print(table(["decoder", "cases read", "misreads", "median ms / case"], out) + "\n")

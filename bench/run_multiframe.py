@@ -54,6 +54,19 @@ def work(args):
     out["first"]["fqr-multiframe"] = first
     out["mf_ms_per_frame"] = t / (max(first, 0) + 1 if first >= 0 else len(imgs)) * 1000
     out["mf_misread"] = bad
+    nlib = os.environ.get("NEONQR_LIB", "")
+    if nlib:   # the other library with a fusion scanner
+        nmf = dec_mod.NeonMultiFrame(nlib)
+        first, nbad = -1, 0
+        for i, im in enumerate(imgs):
+            r = [x[0] for x in nmf.feed(im)]
+            if any(x != text for x in r):
+                nbad += 1
+            if text in r:
+                first = i
+                break
+        out["first"]["neonqr-multiframe"] = first
+        out["neon_mf_misread"] = nbad
     return out
 
 
@@ -64,11 +77,12 @@ if __name__ == "__main__":
     with Pool(4) as pool:
         rows = pool.map(work, jobs, chunksize=2)
     json.dump({"conditions": [c[0] for c in CONDITIONS], "ks": KS, "n": n, "rows": rows}, open(outp, "w"))
-    names = SINGLE + ["fqr-multiframe"]
+    names = SINGLE + ["fqr-multiframe"] + (["neonqr-multiframe"] if os.environ.get("NEONQR_LIB") else [])
     for ci, (cname, _) in enumerate(CONDITIONS):
         print(cname)
         rs = [r for r in rows if r["cond"] == ci]
         for nm in names:
             rates = [sum(1 for r in rs if 0 <= r["first"].get(nm, -1) < k) / len(rs) * 100 for k in KS]
             print(f"  {nm:16s} " + " ".join(f"K={k}:{v:5.1f}%" for k, v in zip(KS, rates)))
-    print("misreads (fqr-multiframe):", sum(r["mf_misread"] for r in rows))
+    print("misreads (fqr-multiframe):", sum(r["mf_misread"] for r in rows),
+          " (neonqr-multiframe):", sum(r.get("neon_mf_misread", 0) for r in rows))
