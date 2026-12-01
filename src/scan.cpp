@@ -235,7 +235,7 @@ struct TPts {
     std::vector<float> tx, ty, tt;  // timing pattern only
 };
 const TPts& templatePts(int ver) {
-    thread_local std::unique_ptr<TPts> cache[41];
+    thread_local std::unique_ptr<TPts> cache[45];
     if (cache[ver]) return *cache[ver];
     cache[ver].reset(new TPts());
     TPts& tp = *cache[ver];
@@ -261,6 +261,14 @@ const TPts& templatePts(int ver) {
             tp.t.push_back(-1.0f);
             tp.w.push_back(0.5f);
         }
+    }
+    if (ver > 40) {  // Micro QR: timing along the top and left edges
+        for (int i = 8; i < N; i++) {
+            float t = (i & 1) ? -1.0f : 1.0f;
+            tp.tx.push_back(i + 0.5f); tp.ty.push_back(0.5f); tp.tt.push_back(t);
+            tp.tx.push_back(0.5f); tp.ty.push_back(i + 0.5f); tp.tt.push_back(t);
+        }
+        return tp;
     }
     for (int i = 8; i <= N - 9; i++) {
         float t = (i & 1) ? -1.0f : 1.0f;
@@ -1342,6 +1350,78 @@ bool tryPair(Ctx& c, const std::vector<Finder>& fs, std::vector<FitEntry>& fits,
     return false;
 }
 
+// Micro QR: a single finder pattern in the top-left corner. Its fitted frame
+// gives position, scale and orientation up to the four rotations; the timing
+// patterns along the two outer edges select rotation and size.
+bool tryMicro(Ctx& c, const FitEntry& f, Result& res) {
+    const Img& im = c.im;
+    struct Cand { float score; int rot, m; };
+    Cand cand[16];
+    int nc = 0;
+    const float msPx = 0.5f * (std::hypot(f.au.x, f.au.y) + std::hypot(f.av.x, f.av.y));
+    auto quad = [&](int rot, int N, float q[8]) {
+        P2 u = f.au, v = f.av;
+        if (u.x * v.y - u.y * v.x < 0) v = P2{-v.x, -v.y};  // right-handed frame
+        for (int r = 0; r < rot; r++) { P2 t = u; u = v; v = P2{-t.x, -t.y}; }
+        const float cx[4] = {0, (float)N, (float)N, 0}, cy[4] = {0, 0, (float)N, (float)N};
+        for (int i = 0; i < 4; i++) {
+            q[2 * i] = f.c.x + (cx[i] - 3.5f) * u.x + (cy[i] - 3.5f) * v.x;
+            q[2 * i + 1] = f.c.y + (cx[i] - 3.5f) * u.y + (cy[i] - 3.5f) * v.y;
+        }
+    };
+    for (int rot = 0; rot < 4; rot++)
+        for (int m = 1; m <= 4; m++) {
+            const VersionInfo& vi = versionInfo(40 + m);
+            const TPts& tp = templatePts(40 + m);
+            float q[8];
+            Homog H;
+            quad(rot, vi.size, q);
+            if (!quadToHomog(q, vi.size, H)) continue;
+            float timing = templateScore(im, H, tp.tx.data(), tp.ty.data(), tp.tt.data(), nullptr, (int)tp.tx.size(), 1);
+            if (timing < 0.45f) continue;
+            cand[nc++] = {funcScore(im, H, tp, 1) + 0.5f * timing, rot, m};
+        }
+    for (int i = 1; i < nc; i++)
+        for (int j = i; j > 0 && cand[j].score > cand[j - 1].score; j--) std::swap(cand[j], cand[j - 1]);
+    TRACE(" micro: %d candidates, best rot %d M%d score %.2f\n", nc, nc ? cand[0].rot : -1, nc ? cand[0].m : 0, nc ? cand[0].score : 0.0f);
+    std::vector<float> samples, z, soft;
+    for (int i = 0; i < nc && i < 8; i++) {
+        const VersionInfo& vi = versionInfo(40 + cand[i].m);
+        const TPts& tp = templatePts(40 + cand[i].m);
+        const int N = vi.size;
+        float q[8];
+        Homog H;
+        quad(cand[i].rot, N, q);
+        for (int pass = 0; pass < 2; pass++) {
+            if (pass == 1) {
+                if (c.opt.effort <= 0) break;
+                if (refineQuad(im, q, N, tp, msPx) < 0.5f) break;
+            }
+            if (!quadToHomog(q, N, H)) break;
+            sampleGrid(im, H, N, msPx, samples);
+            normalizeSamples(samples, N, z);
+            soft.resize(z.size());
+            for (size_t k = 0; k < z.size(); k++) soft[k] = z[k] - 0.5f;
+            Decoded dec;
+            int sym = 0, mask = 0;
+            if (decodeMicroSoft(soft.data(), vi, dec, sym, mask)) {
+                res.bytes = dec.bytes;
+                res.eci = -1;
+                res.version = cand[i].m;
+                res.micro = true;
+                res.ecLevel = "-LMLMLMQ"[sym];
+                res.mask = mask;
+                res.mirrored = false;
+                res.framesUsed = 1;
+                memcpy(res.corners, q, sizeof(q));
+                TRACE("  micro M%d decoded\n", cand[i].m);
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 struct Triple { int a, b, c; float score; };
 
 // Enumerate plausible finder triples (a = top-left), best first.
@@ -1434,7 +1514,7 @@ bool scanAt(Ctx& c, const Img& det, float scale, int binMode, std::vector<Result
           det.h, fs.size(), tBin, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
     if (c.trace && binMode < 0)
         for (const Finder& f : fs) TRACE("   blob (%.1f,%.1f) s %.2f\n", f.x, f.y, f.ms);
-    if (fs.size() < 2) return false;
+    if (fs.empty()) return false;
     // quality: fraction of the expected confirming scan lines (3 modules high)
     auto quality = [](const Finder& f) { return std::min(1.0f, f.count / (2.5f * f.ms)); };
     const bool crowded = binMode >= 0 && fs.size() > 24;
@@ -1488,7 +1568,7 @@ bool scanAt(Ctx& c, const Img& det, float scale, int binMode, std::vector<Result
         TRACE(" crowded: %zu of %zu candidates pass the template check\n", keepF.size(), fs.size());
         fs.swap(keepF);
         qual.swap(keepQ);
-        if (fs.size() < 2) return false;
+        if (fs.empty()) return false;
         if (!c.opt.multi && fs.size() > 40) {  // keep the best supported
             std::vector<int> order(fs.size());
             for (size_t i = 0; i < order.size(); i++) order[i] = (int)i;
@@ -1567,6 +1647,28 @@ bool scanAt(Ctx& c, const Img& det, float scale, int binMode, std::vector<Result
                     c.heavyBudget = c.heavyBudgetInit;
                 }
             }
+    }
+    // Micro QR: every remaining well supported finder on its own.
+    if (c.opt.micro && binMode >= 0) {
+        int tried = 0;
+        for (size_t i = 0; i < fs.size() && tried < 8; i++) {
+            if (used[i] || qual[i] < 0.5f) continue;
+            const FitEntry* f = &finderFit(c, fs, fits, (int)i, 1.0f, 0.0f, false);
+            if (f->score < 0.6f) f = &finderFit(c, fs, fits, (int)i, 1.0f, 1.0f, false);
+            if (f->score < 0.6f) continue;
+            tried++;
+            FitEntry fe = *f;
+            Result r2;
+            if (tryMicro(c, fe, r2)) {
+                bool dup = false;
+                for (const Result& o : results) dup |= sameSymbol(o, r2);
+                for (size_t k = 0; k < fs.size(); k++)
+                    if (inside(r2, fs[k].x, fs[k].y)) used[k] = 1;
+                used[i] = 1;
+                if (!dup) results.push_back(std::move(r2));
+                if (!c.opt.multi) return true;
+            }
+        }
     }
     return false;
 }
@@ -1814,6 +1916,7 @@ fqr_results* fqr_scan(const uint8_t* gray, int width, int height, int stride, in
     o.effort = effort;
     o.multi = (multi & 1) != 0;
     o.tryInvert = (multi & 2) == 0;
+    o.micro = (multi & 4) == 0;
     return new fqr_results{fqr::scan(gray, width, height, stride, o)};
 }
 int fqr_count(const fqr_results* r) { return r ? (int)r->r.size() : 0; }
@@ -1827,7 +1930,7 @@ void fqr_info(const fqr_results* r, int index, int info[8], float corners[8]) {
     if (info) {
         info[0] = x.version; info[1] = x.ecLevel; info[2] = x.mask;
         info[3] = x.mirrored; info[4] = x.eci; info[5] = x.framesUsed;
-        info[6] = x.inverted; info[7] = 0;
+        info[6] = x.inverted; info[7] = x.micro;
     }
     if (corners) memcpy(corners, x.corners, sizeof(x.corners));
 }
@@ -1837,6 +1940,7 @@ fqr_multiframe* fqr_mf_new(int effort, int multi) {
     o.effort = effort;
     o.multi = (multi & 1) != 0;
     o.tryInvert = (multi & 2) == 0;
+    o.micro = (multi & 4) == 0;
     return new fqr_multiframe{new fqr::MultiFrameScanner(o)};
 }
 fqr_results* fqr_mf_feed(fqr_multiframe* mf, const uint8_t* gray, int width, int height, int stride) {

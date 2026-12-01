@@ -1,6 +1,7 @@
 // fqr - fast, robust QR Code scanner (dependency-free C++17)
 //
-// Reads QR Code Model 2 (versions 1-40) from 8-bit grayscale images.
+// Reads QR Code Model 2 (versions 1-40) and Micro QR Code (M1-M4) from 8-bit
+// grayscale images.
 // Designed for tiny, blurred and noisy symbols:
 //   * soft-decision sampling + errors-and-erasures Reed-Solomon
 //   * sub-module grid registration against the function patterns
@@ -27,12 +28,15 @@ struct Options {
     bool multi = false;
     // also look for light-on-dark (inverted) symbols when nothing else is found
     bool tryInvert = true;
+    // also read Micro QR symbols (M1..M4)
+    bool micro = true;
 };
 
 struct Result {
     std::string bytes;   // decoded payload (raw bytes; Kanji segments are Shift-JIS)
-    int version = 0;     // 1..40
-    char ecLevel = 'L';  // 'L','M','Q','H'
+    int version = 0;     // 1..40, or 1..4 (M1..M4) for Micro QR
+    bool micro = false;  // Micro QR symbol
+    char ecLevel = 'L';  // 'L','M','Q','H' ('-' for Micro QR M1: error detection only)
     int mask = 0;        // 0..7
     bool mirrored = false;
     bool inverted = false; // light modules on a dark background
@@ -80,12 +84,13 @@ typedef struct fqr_multiframe fqr_multiframe;
 #define FQR_API __attribute__((visibility("default")))
 #endif
 
-// flags: bit 0 = find all symbols, bit 1 = do not look for inverted symbols
+// flags: bit 0 = find all symbols, bit 1 = do not look for inverted symbols,
+//        bit 2 = do not look for Micro QR symbols
 FQR_API fqr_results* fqr_scan(const uint8_t* gray, int width, int height, int stride,
                               int effort, int flags);
 FQR_API int fqr_count(const fqr_results* r);
 FQR_API const uint8_t* fqr_data(const fqr_results* r, int index, int* length);
-// info: version, ecLevel (ASCII), mask, mirrored, eci, framesUsed, inverted, reserved
+// info: version, ecLevel (ASCII), mask, mirrored, eci, framesUsed, inverted, micro
 FQR_API void fqr_info(const fqr_results* r, int index, int info[8], float corners[8]);
 FQR_API void fqr_free(fqr_results* r);
 

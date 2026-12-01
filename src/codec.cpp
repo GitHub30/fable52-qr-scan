@@ -170,10 +170,48 @@ const int8_t NUM_BLOCKS[4][41] = {
     {-1, 1,  1,  2,  4,  4,  4,  5,  6,  8,  8,  11, 11, 16, 16, 18, 16, 19, 21, 25, 25,
      25, 34, 30, 32, 35, 37, 40, 42, 45, 48, 51, 54, 57, 60, 63, 66, 70, 74, 77, 81}};
 
-VersionInfo g_versions[41];
-std::once_flag g_once[41];
+VersionInfo g_versions[45];  // 1..40: QR versions, 41..44: Micro QR M1..M4
+std::once_flag g_once[45];
+
+void buildMicro(int ver) {
+    VersionInfo& vi = g_versions[ver];
+    vi.version = ver;
+    const int N = vi.size = (ver - 40) * 2 + 9;
+    vi.tmpl.assign((size_t)N * N, 0);
+    vi.func.assign((size_t)N * N, 0);
+    auto set = [&](int x, int y, int v) {
+        if (x < 0 || y < 0 || x >= N || y >= N) return;
+        vi.func[(size_t)y * N + x] = 1;
+        vi.tmpl[(size_t)y * N + x] = (int8_t)v;
+    };
+    for (int i = 8; i < N; i++) {  // timing along the top and left edges
+        set(i, 0, (i & 1) ? -1 : 1);
+        set(0, i, (i & 1) ? -1 : 1);
+    }
+    for (int dy = -4; dy <= 4; dy++)  // finder + separator
+        for (int dx = -4; dx <= 4; dx++) {
+            int d = std::max(std::abs(dx), std::abs(dy));
+            set(3 + dx, 3 + dy, (d == 2 || d == 4) ? -1 : 1);
+        }
+    for (int i = 1; i <= 8; i++) {  // format information
+        set(i, 8, 0);
+        set(8, i, 0);
+    }
+    bool up = true;
+    for (int right = N - 1; right >= 1; right -= 2, up = !up)
+        for (int vert = 0; vert < N; vert++)
+            for (int j = 0; j < 2; j++) {
+                int x = right - j, y = up ? N - 1 - vert : vert;
+                if (!vi.func[(size_t)y * N + x]) vi.dataIdx.push_back(y * N + x);
+            }
+    vi.rawCodewords = (int)vi.dataIdx.size() / 8;
+}
 
 void buildVersion(int ver) {
+    if (ver > 40) {
+        buildMicro(ver);
+        return;
+    }
     VersionInfo& vi = g_versions[ver];
     vi.version = ver;
     int N = vi.size = ver * 4 + 17;
@@ -407,7 +445,125 @@ bool parseBitStream(const uint8_t* data, int len, int ver, Decoded& out) {
     }
     return sawSegment && !s.empty();
 }
+// Micro QR bit stream: mode indicator of m-1 bits, shorter character counts,
+// a zero count terminates.
+bool parseMicroStream(const uint8_t* data, int nbits, int m, Decoded& out) {
+    static const char ALNUM[] = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:";
+    BitReader br{data, nbits};
+    std::string& s = out.bytes;
+    s.clear();
+    for (;;) {
+        int mode = 0;
+        if (m > 1) {
+            if (br.left() < m - 1) break;
+            mode = br.get(m - 1);
+        }
+        const int cb = (mode == 0 ? 3 : mode == 1 ? 2 : mode == 2 ? 2 : 1) + (m - 1);
+        if (br.left() < cb) break;
+        int n = br.get(cb);
+        if (n == 0) break;
+        if (mode == 0) {
+            while (n >= 3) {
+                if (br.left() < 10) return false;
+                int v = br.get(10);
+                if (v >= 1000) return false;
+                s += (char)('0' + v / 100); s += (char)('0' + v / 10 % 10); s += (char)('0' + v % 10);
+                n -= 3;
+            }
+            if (n == 2) {
+                if (br.left() < 7) return false;
+                int v = br.get(7);
+                if (v >= 100) return false;
+                s += (char)('0' + v / 10); s += (char)('0' + v % 10);
+            } else if (n == 1) {
+                if (br.left() < 4) return false;
+                int v = br.get(4);
+                if (v >= 10) return false;
+                s += (char)('0' + v);
+            }
+        } else if (mode == 1) {
+            while (n >= 2) {
+                if (br.left() < 11) return false;
+                int v = br.get(11);
+                if (v >= 45 * 45) return false;
+                s += ALNUM[v / 45]; s += ALNUM[v % 45];
+                n -= 2;
+            }
+            if (n == 1) {
+                if (br.left() < 6) return false;
+                int v = br.get(6);
+                if (v >= 45) return false;
+                s += ALNUM[v];
+            }
+        } else if (mode == 2) {
+            if (br.left() < n * 8) return false;
+            for (int i = 0; i < n; i++) s += (char)br.get(8);
+        } else {
+            if (br.left() < n * 13) return false;
+            for (int i = 0; i < n; i++) {
+                int v = br.get(13);
+                int c = ((v / 0xC0) << 8) | (v % 0xC0);
+                c += (c < 0x1F00) ? 0x8140 : 0xC140;
+                s += (char)(c >> 8); s += (char)(c & 0xFF);
+            }
+        }
+    }
+    return !s.empty();
+}
 } // namespace
+
+bool decodeMicroSoft(const float* soft, const VersionInfo& vi, Decoded& out, int& symbolOut, int& maskOut) {
+    // symbol number -> M version, EC level, data codewords, EC codewords, RS check margin
+    static const struct { int m; char ecl; int data, ecc, margin; } SYM[8] = {
+        {1, '-', 3, 2, 2}, {2, 'L', 5, 5, 3}, {2, 'M', 4, 6, 2}, {3, 'L', 11, 6, 2},
+        {3, 'M', 9, 8, 0}, {4, 'L', 16, 8, 2}, {4, 'M', 14, 10, 0}, {4, 'Q', 10, 14, 0}};
+    const int N = vi.size, m = vi.version - 40;
+    // format information: 15 bits, MSB first along row 8 then up column 8
+    float fs[15];
+    for (int i = 0; i < 8; i++) fs[i] = soft[8 * N + 1 + i];
+    for (int i = 0; i < 7; i++) fs[8 + i] = soft[(7 - i) * N + 8];
+    int bestF = -1, bestMm = 99;
+    float bestScore = -1e30f;
+    for (int f = 0; f < 32; f++) {
+        int w = bchFormat(f) ^ 0x5412 ^ 0x4445;  // bchFormat applies the QR mask; swap it for the Micro QR one
+        float sc = 0;
+        int mm = 0;
+        for (int i = 0; i < 15; i++) {
+            bool bit = (w >> (14 - i)) & 1;
+            sc += bit ? fs[i] : -fs[i];
+            mm += (fs[i] > 0) != bit;
+        }
+        if (sc > bestScore) { bestScore = sc; bestF = f; bestMm = mm; }
+    }
+    if (bestF < 0 || bestMm > 2) return false;
+    const int sym = bestF >> 2, mask = bestF & 3;
+    if (SYM[sym].m != m) return false;
+    static const int qrMask[4] = {1, 4, 6, 7};
+    const int D = SYM[sym].data, E = SYM[sym].ecc;
+    const bool shortLast = (m == 1 || m == 3);
+    const int dataBits = 8 * D - (shortLast ? 4 : 0);
+    if ((int)vi.dataIdx.size() < dataBits + 8 * E) return false;
+    uint8_t cw[32];
+    int pos = 0;
+    for (int k = 0; k < D + E; k++) {
+        int nb = (shortLast && k == D - 1) ? 4 : 8, byte = 0;
+        for (int b = 0; b < nb; b++) {
+            int idx = vi.dataIdx[pos++];
+            float sv = soft[idx];
+            if (maskBit(qrMask[mask], idx % N, idx / N)) sv = -sv;
+            byte = (byte << 1) | (sv > 0);
+        }
+        cw[k] = (uint8_t)(nb == 4 ? byte << 4 : byte);
+    }
+    int r = rsDecode(cw, D + E, E, nullptr, 0, SYM[sym].margin);
+    if (r < 0) return false;
+    if (shortLast && (cw[D - 1] & 0x0F)) return false;  // the padding nibble cannot be set
+    out.corrected = r;
+    out.eci = -1;
+    symbolOut = sym;
+    maskOut = mask;
+    return parseMicroStream(cw, dataBits, m, out);
+}
 
 const VersionInfo& versionInfo(int version) {
     std::call_once(g_once[version], buildVersion, version);

@@ -27,7 +27,7 @@ struct VersionInfo {
     std::vector<int> align;       // alignment pattern centre coordinates
     int rawCodewords = 0;
 };
-const VersionInfo& versionInfo(int version);
+const VersionInfo& versionInfo(int version);  // 1..40: QR, 41..44: Micro QR M1..M4
 
 int eccPerBlock(int version, int ecl);  // ecl: 0=L 1=M 2=Q 3=H
 int numBlocks(int version, int ecl);
@@ -51,6 +51,10 @@ struct Decoded {
 // Full decode from a soft module matrix (soft > 0 means dark, |soft| is the
 // confidence). Tries the given format. Returns true on success.
 bool decodeSoftMatrix(const float* soft, const VersionInfo& vi, int fmt5, Decoded& out);
+
+// Micro QR: decode from a soft module matrix sampled for versionInfo(40 + m).
+// symbol receives the symbol number (0 = M1, 1 = M2-L ... 7 = M4-Q).
+bool decodeMicroSoft(const float* soft, const VersionInfo& vi, Decoded& out, int& symbol, int& mask);
 
 // --------------------------------------------------------------- detect.cpp
 struct Img {

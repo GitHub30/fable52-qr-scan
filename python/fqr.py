@@ -33,7 +33,7 @@ _lib.fqr_mf_free.argtypes = [ctypes.c_void_p]
 
 
 class Result:
-    __slots__ = ("bytes", "version", "ec_level", "mask", "mirrored", "inverted", "eci", "frames_used", "corners")
+    __slots__ = ("bytes", "version", "ec_level", "mask", "mirrored", "inverted", "micro", "eci", "frames_used", "corners")
 
     @property
     def text(self):
@@ -45,7 +45,7 @@ class Result:
         return self.bytes.decode("latin-1")
 
     def __repr__(self):
-        return f"<fqr.Result v{self.version}-{self.ec_level} {self.text!r}>"
+        return f"<fqr.Result {'M' if self.micro else 'v'}{self.version}-{self.ec_level} {self.text!r}>"
 
 
 def _gray(img):
@@ -71,6 +71,7 @@ def _collect(h):
             r.version, r.ec_level, r.mask = info[0], chr(info[1]), info[2]
             r.mirrored, r.eci, r.frames_used = bool(info[3]), info[4], info[5]
             r.inverted = bool(info[6])
+            r.micro = bool(info[7])
             r.corners = [(corners[2 * k], corners[2 * k + 1]) for k in range(4)]
             out.append(r)
     finally:
@@ -78,22 +79,22 @@ def _collect(h):
     return out
 
 
-def _flags(multi, try_invert):
-    return (1 if multi else 0) | (0 if try_invert else 2)
+def _flags(multi, try_invert, micro=True):
+    return (1 if multi else 0) | (0 if try_invert else 2) | (0 if micro else 4)
 
 
-def scan(img, effort=2, multi=False, try_invert=True):
+def scan(img, effort=2, multi=False, try_invert=True, micro=True):
     """Scan a grayscale (H,W) or colour (H,W,3) uint8 array. Returns a list of Result."""
     a = _gray(img)
     h, w = a.shape
-    return _collect(_lib.fqr_scan(a.ctypes.data_as(_u8p), w, h, a.strides[0], effort, _flags(multi, try_invert)))
+    return _collect(_lib.fqr_scan(a.ctypes.data_as(_u8p), w, h, a.strides[0], effort, _flags(multi, try_invert, micro)))
 
 
 class MultiFrameScanner:
     """Fuses several frames of the same symbol when single frames are unreadable."""
 
-    def __init__(self, effort=2, multi=False, try_invert=True):
-        self._h = _lib.fqr_mf_new(effort, _flags(multi, try_invert))
+    def __init__(self, effort=2, multi=False, try_invert=True, micro=True):
+        self._h = _lib.fqr_mf_new(effort, _flags(multi, try_invert, micro))
 
     def feed(self, img):
         a = _gray(img)
