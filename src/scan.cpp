@@ -966,6 +966,7 @@ struct Collected {
     std::vector<float> z;
 };
 
+struct FitEntry { int finder, bin; P2 c, au, av; float score; };
 struct Tried { P2 tl, tr, bl, br; int ver; };
 struct Ctx {
     Img im;
@@ -975,6 +976,7 @@ struct Ctx {
     int heavyBudget = 0;        // remaining refine + deblur attempts
     int heavyBudgetInit = 0;
     float noise = 0;            // estimated sensor noise sigma of the input
+    std::vector<FitEntry> microCand;  // finders to try as Micro QR symbols
     bool lastPlausible = true;  // did the last tryVersion pass the function pattern check?
     bool allowPairs = false;    // also try symbols with a hidden finder (second pass)
     bool trace = false;
@@ -1099,7 +1101,6 @@ bool tryVersion(Ctx& c, P2 tl, P2 tr, P2 bl, P2 br, int ver, bool directOnly, Re
     return false;
 }
 
-struct FitEntry { int finder, bin; P2 c, au, av; float score; };
 
 // Local affine frame of finder `idx`, started with the u axis along (dx, dy).
 // A converged fit does not depend on the orientation it was started from, so
@@ -1405,7 +1406,7 @@ bool tryMicro(Ctx& c, const FitEntry& f, Result& res) {
         quad(cand[i].rot, N, q);
         for (int pass = 0; pass < 2; pass++) {
             if (pass == 1) {
-                if (c.opt.effort <= 0) break;
+                if (i >= 4) break;  // refinement only for the best hypotheses
                 if (refineQuad(im, q, N, tp, msPx) < 0.5f) break;
             }
             if (!quadToHomog(q, N, H)) break;
@@ -1665,29 +1666,52 @@ bool scanAt(Ctx& c, const Img& det, float scale, int binMode, std::vector<Result
                 }
             }
     }
-    // Micro QR: every remaining well supported finder on its own.
+    // Micro QR: remember the remaining well supported finders; they are tried
+    // once the regular search of this pass has finished (see runMicro).
     if (c.opt.micro && binMode >= 0) {
-        int tried = 0;
-        for (size_t i = 0; i < fs.size() && tried < 8; i++) {
+        int added = 0;
+        for (size_t i = 0; i < fs.size() && added < 8; i++) {
             if (used[i] || qual[i] < 0.5f) continue;
             const FitEntry* f = &finderFit(c, fs, fits, (int)i, 1.0f, 0.0f, false);
             if (f->score < 0.6f) f = &finderFit(c, fs, fits, (int)i, 1.0f, 1.0f, false);
             if (f->score < 0.6f) continue;
-            tried++;
-            FitEntry fe = *f;
-            Result r2;
-            if (tryMicro(c, fe, r2)) {
-                bool dup = false;
-                for (const Result& o : results) dup |= sameSymbol(o, r2);
-                for (size_t k = 0; k < fs.size(); k++)
-                    if (inside(r2, fs[k].x, fs[k].y)) used[k] = 1;
-                used[i] = 1;
-                if (!dup) results.push_back(std::move(r2));
-                if (!c.opt.multi) return true;
-            }
+            bool known = false;
+            for (FitEntry& m : c.microCand)
+                if (std::hypot(m.c.x - f->c.x, m.c.y - f->c.y) < 2 * std::hypot(f->au.x, f->au.y)) {
+                    known = true;
+                    if (f->score > m.score) m = *f;  // keep the better registration
+                }
+            if (!known) { c.microCand.push_back(*f); added++; }
         }
     }
     return false;
+}
+
+// Try the collected single finders as Micro QR symbols.
+void runMicro(Ctx& c, std::vector<Result>& results) {
+    std::vector<FitEntry> cand;
+    cand.swap(c.microCand);
+    for (const FitEntry& f : cand) {
+        if (!results.empty() && !c.opt.multi) return;
+        bool covered = false;
+        for (const Result& r : results) {
+            bool pos = false, neg = false;
+            for (int i = 0; i < 4; i++) {
+                int j = (i + 1) & 3;
+                float cr = (r.corners[2 * j] - r.corners[2 * i]) * (f.c.y - r.corners[2 * i + 1]) -
+                           (r.corners[2 * j + 1] - r.corners[2 * i + 1]) * (f.c.x - r.corners[2 * i]);
+                if (cr > 0) pos = true; else neg = true;
+            }
+            covered |= !(pos && neg);
+        }
+        if (covered) continue;
+        Result r;
+        if (tryMicro(c, f, r)) {
+            bool dup = false;
+            for (const Result& o : results) dup |= sameSymbol(o, r);
+            if (!dup) results.push_back(std::move(r));
+        }
+    }
 }
 
 void scanCore(const Img& im, const Options& opt, std::vector<Result>& results,
@@ -1764,6 +1788,7 @@ void scanCore(const Img& im, const Options& opt, std::vector<Result>& results,
         }
         if (scanAt(c, lv[k], 1.0f / (1 << k), 0, results)) return;
     }
+    runMicro(c, results);
     if (pass1Only) return;
     // Light-on-dark symbols: one plain detection pass on the negative image.
     if (opt.tryInvert && !done()) {
@@ -1794,6 +1819,8 @@ void scanCore(const Img& im, const Options& opt, std::vector<Result>& results,
     if (pixels(b) <= 1.2e6) {  // tiny modules: detect on an enlarged copy
         upscale(lv[b], 2, up);
         if (scanAt(c, up.img(), 2.0f * bs, 0, results) || done()) return;
+        runMicro(c, results);
+        if (done()) return;
     }
     if (opt.effort <= 1) return;
     // low contrast / strong illumination gradients: local-mean binarization
@@ -1810,6 +1837,7 @@ void scanCore(const Img& im, const Options& opt, std::vector<Result>& results,
         upscale(lv[b], 3, up);
         if (scanAt(c, up.img(), 3.0f * bs, 0, results)) return;
     }
+    runMicro(c, results);
 }
 
 void scanImpl(const Img& im, const Options& opt, std::vector<Result>& results,

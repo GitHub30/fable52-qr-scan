@@ -106,3 +106,50 @@ if os.path.exists(p):
             cells.append(v)
         rows.append([r["case"]] + cells)
     print(table(["image"] + names, rows) + "\n")
+
+p = os.path.join(d, "suite.json")
+if os.path.exists(p):
+    rows = json.load(open(p))
+    names = cols({r["decoder"] for r in rows})
+    cats = []
+    for r in rows:
+        if r["category"] not in cats:
+            cats.append(r["category"])
+
+    def rate(k, sel):
+        e = sum(r["expected"] for r in rows if r["decoder"] == k and sel(r))
+        c = sum(r["correct"] for r in rows if r["decoder"] == k and sel(r))
+        return 100.0 * c / e if e else 0.0
+
+    def ms(k, sel):
+        n = sum(r["images"] for r in rows if r["decoder"] == k and sel(r))
+        return sum(r["ms_mean"] * r["images"] for r in rows if r["decoder"] == k and sel(r)) / max(n, 1)
+
+    print("## Synthetic suite of opus55-qr-scan (correct reads, %)\n")
+    out = []
+    for c in cats:
+        sel = lambda r, c=c: r["category"] == c
+        n = sum(r["images"] for r in rows if r["decoder"] == names[0] and sel(r))
+        if c == "negative":
+            out.append([f"negative (no symbol), mean ms", n] + bold_best([ms(k, sel) for k in names], lambda v: f"{v:.1f}", hi=False))
+        else:
+            out.append([c, n] + bold_best([rate(k, sel) for k in names], lambda v: f"{v:.1f}"))
+    alls = lambda r: True
+    out.append(["**all symbols**", sum(r["images"] for r in rows if r["decoder"] == names[0])] +
+               bold_best([rate(k, alls) for k in names], lambda v: f"{v:.1f}"))
+    out.append(["mean ms / image", ""] + bold_best([ms(k, alls) for k in names], lambda v: f"{v:.2f}", hi=False))
+    out.append(["misreads", ""] + [str(sum(r["fp"] for r in rows if r["decoder"] == k)) for k in names])
+    print(table(["category", "images"] + names, out) + "\n")
+    print("**Hardest level of each category**\n")
+    out = []
+    for c in cats:
+        if c == "negative":
+            continue
+        levels = []
+        for r in rows:
+            if r["category"] == c and r["level"] not in levels:
+                levels.append(r["level"])
+        worst = min(levels, key=lambda l: sum(rate(k, lambda r, c=c, l=l: r["category"] == c and r["level"] == l) for k in names))
+        sel = lambda r, c=c, l=worst: r["category"] == c and r["level"] == l
+        out.append([f"{c} / {worst.strip()}"] + bold_best([rate(k, sel) for k in names], lambda v: f"{v:.1f}"))
+    print(table(["level"] + names, out) + "\n")
