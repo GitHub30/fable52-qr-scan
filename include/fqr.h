@@ -1,0 +1,98 @@
+// fqr - fast, robust QR Code scanner (dependency-free C++17)
+//
+// Reads QR Code Model 2 (versions 1-40) from 8-bit grayscale images.
+// Designed for tiny, blurred and noisy symbols:
+//   * soft-decision sampling + errors-and-erasures Reed-Solomon
+//   * sub-module grid registration against the function patterns
+//   * blur estimation and module-domain deconvolution
+//   * optional fusion of several frames of the same symbol
+#ifndef FQR_H
+#define FQR_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace fqr {
+
+struct Options {
+    // 0: fast path only (clean images), 1: + grid refinement / deblurring,
+    // 2: + extra image scales and binarizations (default, most robust)
+    int effort = 2;
+    // false: stop after the first decoded symbol; true: find all symbols
+    bool multi = false;
+};
+
+struct Result {
+    std::string bytes;   // decoded payload (raw bytes; Kanji segments are Shift-JIS)
+    int version = 0;     // 1..40
+    char ecLevel = 'L';  // 'L','M','Q','H'
+    int mask = 0;        // 0..7
+    bool mirrored = false;
+    int eci = -1;        // last ECI assignment seen, -1 if none
+    float corners[8] = {0}; // TL, TR, BR, BL (x,y) in image pixels
+    int framesUsed = 1;  // >1 when decoded from fused frames
+};
+
+// Scan one grayscale image (row-major, 0 = black, 255 = white).
+std::vector<Result> scan(const uint8_t* gray, int width, int height, int stride,
+                         const Options& opt = Options());
+
+// Multi-frame scanner: feed successive frames of the same scene. Symbols that
+// cannot be decoded from a single frame are registered on their module grid
+// and accumulated; decoding is retried on the fused soft data.
+class MultiFrameScanner {
+public:
+    explicit MultiFrameScanner(const Options& opt = Options());
+    ~MultiFrameScanner();
+    MultiFrameScanner(const MultiFrameScanner&) = delete;
+    MultiFrameScanner& operator=(const MultiFrameScanner&) = delete;
+
+    std::vector<Result> feed(const uint8_t* gray, int width, int height, int stride);
+    void reset();
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+const char* version();
+
+} // namespace fqr
+
+extern "C" {
+#endif
+
+// ---- C API ---------------------------------------------------------------
+typedef struct fqr_results fqr_results;
+typedef struct fqr_multiframe fqr_multiframe;
+
+#if defined(_WIN32)
+#define FQR_API __declspec(dllexport)
+#else
+#define FQR_API __attribute__((visibility("default")))
+#endif
+
+FQR_API fqr_results* fqr_scan(const uint8_t* gray, int width, int height, int stride,
+                              int effort, int multi);
+FQR_API int fqr_count(const fqr_results* r);
+FQR_API const uint8_t* fqr_data(const fqr_results* r, int index, int* length);
+// info: version, ecLevel (ASCII), mask, mirrored, eci, framesUsed
+FQR_API void fqr_info(const fqr_results* r, int index, int info[6], float corners[8]);
+FQR_API void fqr_free(fqr_results* r);
+
+FQR_API fqr_multiframe* fqr_mf_new(int effort, int multi);
+FQR_API fqr_results* fqr_mf_feed(fqr_multiframe* mf, const uint8_t* gray, int width,
+                                 int height, int stride);
+FQR_API void fqr_mf_reset(fqr_multiframe* mf);
+FQR_API void fqr_mf_free(fqr_multiframe* mf);
+FQR_API const char* fqr_version(void);
+
+#ifdef __cplusplus
+}
+#endif
+#endif // FQR_H

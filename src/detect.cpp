@@ -1,0 +1,255 @@
+// Binarization and finder pattern detection.
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+
+#include "internal.h"
+
+namespace fqr {
+
+// Block-adaptive threshold (8x8 blocks, 5x5 block neighbourhood). Flat blocks
+// inherit the threshold of their neighbours so that large uniform areas do not
+// turn into noise. Output: 1 = dark, 0 = light.
+void binarize(const Img& im, std::vector<uint8_t>& bin) {
+    const int w = im.w, h = im.h, B = 8;
+    const int bw = (w + B - 1) / B, bh = (h + B - 1) / B;
+    bin.resize((size_t)w * h);
+    std::vector<int> avg((size_t)bw * bh);
+    for (int by = 0; by < bh; by++) {
+        int y0 = std::min(by * B, std::max(0, h - B));
+        int y1 = std::min(y0 + B, h);
+        for (int bx = 0; bx < bw; bx++) {
+            int x0 = std::min(bx * B, std::max(0, w - B));
+            int x1 = std::min(x0 + B, w);
+            int mn = 255, mx = 0, sum = 0;
+            for (int y = y0; y < y1; y++) {
+                const uint8_t* p = im.d + (size_t)y * im.stride;
+                for (int x = x0; x < x1; x++) {
+                    int v = p[x];
+                    sum += v;
+                    mn = v < mn ? v : mn;
+                    mx = v > mx ? v : mx;
+                }
+            }
+            int a = sum / ((y1 - y0) * (x1 - x0));
+            if (mx - mn <= 24) {
+                a = mn / 2;
+                if (by > 0 && bx > 0) {
+                    int nb = (avg[(size_t)(by - 1) * bw + bx] + 2 * avg[(size_t)by * bw + bx - 1] +
+                              avg[(size_t)(by - 1) * bw + bx - 1]) / 4;
+                    if (mn < nb) a = nb;
+                }
+            }
+            avg[(size_t)by * bw + bx] = a;
+        }
+    }
+    std::vector<uint8_t> thr((size_t)bw * bh);
+    for (int by = 0; by < bh; by++) {
+        int cy = std::min(std::max(by, 2), std::max(bh - 3, 0));
+        for (int bx = 0; bx < bw; bx++) {
+            int cx = std::min(std::max(bx, 2), std::max(bw - 3, 0));
+            int sum = 0, cnt = 0;
+            for (int dy = -2; dy <= 2; dy++) {
+                int yy = cy + dy;
+                if (yy < 0 || yy >= bh) continue;
+                for (int dx = -2; dx <= 2; dx++) {
+                    int xx = cx + dx;
+                    if (xx < 0 || xx >= bw) continue;
+                    sum += avg[(size_t)yy * bw + xx];
+                    cnt++;
+                }
+            }
+            thr[(size_t)by * bw + bx] = (uint8_t)(sum / cnt);
+        }
+    }
+    for (int y = 0; y < h; y++) {
+        const uint8_t* p = im.d + (size_t)y * im.stride;
+        uint8_t* o = bin.data() + (size_t)y * w;
+        const uint8_t* t = thr.data() + (size_t)std::min(y / B, bh - 1) * bw;
+        int x = 0;
+        for (int bx = 0; bx < bw; bx++) {
+            const uint8_t tv = t[bx];
+            int xe = std::min(x + B, w);
+            for (; x < xe; x++) o[x] = p[x] <= tv;
+        }
+    }
+}
+
+// Local-mean threshold over a (2r+1)^2 window (integral image). Slower but
+// follows illumination gradients more closely; used as a fallback.
+void binarizeMean(const Img& im, std::vector<uint8_t>& bin, int r) {
+    const int w = im.w, h = im.h;
+    bin.resize((size_t)w * h);
+    std::vector<uint32_t> integ((size_t)(w + 1) * (h + 1), 0);
+    for (int y = 0; y < h; y++) {
+        const uint8_t* p = im.d + (size_t)y * im.stride;
+        uint32_t* cur = integ.data() + (size_t)(y + 1) * (w + 1);
+        const uint32_t* prev = cur - (w + 1);
+        uint32_t row = 0;
+        for (int x = 0; x < w; x++) {
+            row += p[x];
+            cur[x + 1] = prev[x + 1] + row;
+        }
+    }
+    for (int y = 0; y < h; y++) {
+        int y0 = std::max(0, y - r), y1 = std::min(h, y + r + 1);
+        const uint32_t* a = integ.data() + (size_t)y0 * (w + 1);
+        const uint32_t* b = integ.data() + (size_t)y1 * (w + 1);
+        const uint8_t* p = im.d + (size_t)y * im.stride;
+        uint8_t* o = bin.data() + (size_t)y * w;
+        for (int x = 0; x < w; x++) {
+            int x0 = std::max(0, x - r), x1 = std::min(w, x + r + 1);
+            uint32_t sum = b[x1] - b[x0] - a[x1] + a[x0];
+            uint32_t area = (uint32_t)((y1 - y0) * (x1 - x0));
+            // dark if clearly below the local mean
+            o[x] = (uint32_t)(p[x] + 4) * area <= sum;
+        }
+    }
+}
+
+namespace {
+
+// Ratio test for five runs dark-light-dark-light-dark = 1:1:3:1:1. Uses sums
+// of adjacent runs (edge-to-similar-edge distances), which are invariant to
+// the dark/light bias introduced by blur and thresholding.
+inline bool finderRatio(int b1, int w1, int c, int w2, int b2, float& ms) {
+    int p1 = b1 + w1, p2 = w1 + c, p3 = c + w2, p4 = w2 + b2;
+    float m = (p1 + p2 + p3 + p4) * (1.0f / 12.0f);
+    if (m < 0.6f) return false;
+    float t = 0.80f * m + 0.5f;
+    if (std::fabs(p1 - 2 * m) > t || std::fabs(p4 - 2 * m) > t) return false;
+    float t2 = 1.0f * m + 0.5f;
+    if (std::fabs(p2 - 4 * m) > t2 || std::fabs(p3 - 4 * m) > t2) return false;
+    if (c < b1 || c < b2 || c < w1 || c < w2) return false;
+    if (c > 4.6f * m + 1 || c < 1.6f * m - 1) return false;
+    ms = m;
+    return true;
+}
+
+struct Scan {
+    const uint8_t* bin;
+    int w, h;
+    inline int at(int x, int y) const { return bin[(size_t)y * w + x]; }
+
+    // Walk from (x,y) (dark) along direction (dx,dy) both ways and collect the
+    // five runs. Returns false if the image border is hit or runs are too long.
+    bool cross(int x, int y, int dx, int dy, int maxRun, float& centre, float& ms) const {
+        int r[5] = {0, 0, 0, 0, 0};
+        int cx = x, cy = y;
+        // backward: centre, white, dark
+        int n = 0;
+        while (cx >= 0 && cy >= 0 && cx < w && cy < h && at(cx, cy) && n <= maxRun * 3) { n++; cx -= dx; cy -= dy; }
+        int back = n;
+        if (n > maxRun * 3) return false;
+        n = 0;
+        while (cx >= 0 && cy >= 0 && cx < w && cy < h && !at(cx, cy) && n <= maxRun) { n++; cx -= dx; cy -= dy; }
+        if (n == 0 || n > maxRun) return false;
+        r[1] = n;
+        n = 0;
+        while (cx >= 0 && cy >= 0 && cx < w && cy < h && at(cx, cy) && n <= maxRun) { n++; cx -= dx; cy -= dy; }
+        if (n == 0 || n > maxRun) return false;
+        r[0] = n;
+        // forward
+        cx = x + dx; cy = y + dy;
+        n = 0;
+        while (cx >= 0 && cy >= 0 && cx < w && cy < h && at(cx, cy) && n <= maxRun * 3) { n++; cx += dx; cy += dy; }
+        int fwd = n;
+        if (n > maxRun * 3) return false;
+        r[2] = back + fwd;
+        n = 0;
+        while (cx >= 0 && cy >= 0 && cx < w && cy < h && !at(cx, cy) && n <= maxRun) { n++; cx += dx; cy += dy; }
+        if (n == 0 || n > maxRun) return false;
+        r[3] = n;
+        n = 0;
+        while (cx >= 0 && cy >= 0 && cx < w && cy < h && at(cx, cy) && n <= maxRun) { n++; cx += dx; cy += dy; }
+        if (n == 0 || n > maxRun) return false;
+        r[4] = n;
+        if (!finderRatio(r[0], r[1], r[2], r[3], r[4], ms)) return false;
+        // centre of the middle run, in steps relative to the start pixel centre
+        centre = (fwd - back + 1) * 0.5f;
+        return true;
+    }
+};
+
+} // namespace
+
+void findFinders(const uint8_t* bin, int w, int h, std::vector<Finder>& out) {
+    out.clear();
+    if (w < 12 || h < 12) return;
+    Scan sc{bin, w, h};
+    std::vector<int> edges;
+    edges.reserve(w + 2);
+    struct Acc { double x, y, ms; int n; float rx, ry; int hits; };
+    std::vector<Acc> acc;
+
+    for (int y = 0; y < h; y++) {
+        const uint8_t* row = bin + (size_t)y * w;
+        // collect run boundaries using 8-byte words
+        edges.clear();
+        edges.push_back(0);
+        int x = 0;
+        for (; x + 9 <= w; x += 8) {
+            uint64_t a, b;
+            memcpy(&a, row + x, 8);
+            memcpy(&b, row + x + 1, 8);
+            uint64_t d = a ^ b;
+            while (d) {
+                int k = __builtin_ctzll(d) >> 3;
+                edges.push_back(x + k + 1);
+                d &= d - 1;
+            }
+        }
+        for (; x + 1 < w; x++)
+            if (row[x] != row[x + 1]) edges.push_back(x + 1);
+        edges.push_back(w);
+        int nr = (int)edges.size() - 1;
+        if (nr < 5) continue;
+        for (int j = row[0] ? 0 : 1; j + 5 <= nr; j += 2) {
+            const int* e = edges.data() + j;
+            float ms;
+            if (!finderRatio(e[1] - e[0], e[2] - e[1], e[3] - e[2], e[4] - e[3], e[5] - e[4], ms))
+                continue;
+            float cx = (e[2] + e[3]) * 0.5f;
+            // already known? (cheap rejection of repeated hits)
+            bool known = false;
+            for (Acc& a : acc) {
+                float fx = (float)(a.x / a.n), fy = (float)(a.y / a.n);
+                if (std::fabs(cx - fx) <= a.rx && std::fabs(y + 0.5f - fy) <= a.ry) {
+                    known = true;
+                    a.hits++;
+                    break;
+                }
+            }
+            if (known) continue;
+            int ix = std::min(w - 1, (int)cx);
+            int maxRun = (int)(ms * 2.5f) + 3;
+            float cv, mv;
+            if (!sc.cross(ix, y, 0, 1, maxRun, cv, mv)) continue;
+            if (mv > ms * 2.2f || ms > mv * 2.2f) continue;
+            float cy = y + 0.5f + cv;
+            int iy = std::min(h - 1, std::max(0, (int)cy));
+            float ch, mh;
+            if (!sc.cross(ix, iy, 1, 0, maxRun, ch, mh)) continue;
+            cx = ix + 0.5f + ch;
+            ix = std::min(w - 1, std::max(0, (int)cx));
+            float m = (mh + mv) * 0.5f;
+            bool merged = false;
+            for (Acc& a : acc) {
+                float fx = (float)(a.x / a.n), fy = (float)(a.y / a.n);
+                float am = (float)(a.ms / a.n);
+                float lim = std::max(am, m) * 2.0f;
+                if (std::fabs(cx - fx) <= lim && std::fabs(cy - fy) <= lim) {
+                    a.x += cx; a.y += cy; a.ms += m; a.n++; a.hits++;
+                    merged = true;
+                    break;
+                }
+            }
+            if (!merged) acc.push_back({cx, cy, m, 1, m * 1.2f, m * 1.2f, 1});
+        }
+    }
+    out.reserve(acc.size());
+    for (const Acc& a : acc)
+        out.push_back({(float)(a.x / a.n), (float)(a.y / a.n), (float)(a.ms / a.n), a.hits});
+}
+
+} // namespace fqr
