@@ -57,6 +57,26 @@ def main():
     got = sorted(x.text for x in fqr.scan(canvas, multi=True))
     check("multiple symbols", got == sorted(texts), f"{len(got)}/3")
 
+    # light-on-dark symbol
+    text, ver, imgs = synth.make_case(7, module_px=4, noise=3)
+    r = fqr.scan(255 - imgs[0])
+    check("inverted symbol", bool(r) and r[0].text == text and r[0].inverted)
+
+    # one finder pattern hidden: the two remaining ones must be enough
+    hidden = 0
+    for s_ in range(10):
+        text, ver, imgs = synth.make_case(200 + s_, module_px=5, noise=3, payload="https://ex.jp/hidden-finder-%d" % s_)
+        r0 = fqr.scan(imgs[0])
+        if not r0:
+            continue
+        img = imgs[0].copy()
+        cx, cy = r0[0].corners[1]                      # top-right symbol corner
+        c0 = np.mean(np.array(r0[0].corners), axis=0)
+        px, py = cx + 0.12 * (c0[0] - cx), cy + 0.12 * (c0[1] - cy)  # roughly the finder centre
+        cv2.circle(img, (int(px), int(py)), 16, 30, -1)
+        hidden += any(x.text == text for x in fqr.scan(img))
+    check("hidden finder pattern", hidden >= 8, f"{hidden}/10")
+
     # no false reads on images without a symbol
     rs = np.random.RandomState(0)
     false_reads = 0
