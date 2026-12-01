@@ -66,7 +66,7 @@ struct Finder {
     float ms;     // estimated module size along the scan axes
     int count;    // number of confirming scan lines
 };
-void binarize(const Img& im, std::vector<uint8_t>& bin);        // block-adaptive
+void binarize(const Img& im, std::vector<uint8_t>& bin, float noise);  // block-adaptive
 void binarizeMean(const Img& im, std::vector<uint8_t>& bin, int radius); // local mean
 void findFinders(const uint8_t* bin, int w, int h, std::vector<Finder>& out);
 void findFindersBlob(const Img& im, std::vector<Finder>& out);  // blur-tolerant

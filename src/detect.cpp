@@ -10,7 +10,7 @@ namespace fqr {
 // Block-adaptive threshold (8x8 blocks, 5x5 block neighbourhood). Flat blocks
 // inherit the threshold of their neighbours so that large uniform areas do not
 // turn into noise. Output: 1 = dark, 0 = light.
-void binarize(const Img& im, std::vector<uint8_t>& bin) {
+void binarize(const Img& im, std::vector<uint8_t>& bin, float noise) {
     const int w = im.w, h = im.h, B = 8;
     const int bw = (w + B - 1) / B, bh = (h + B - 1) / B;
     bin.resize((size_t)w * h);
@@ -57,7 +57,10 @@ void binarize(const Img& im, std::vector<uint8_t>& bin) {
     }
     // blocks whose dynamic range is small compared to the image contrast are
     // treated as flat (suppresses sensor-noise speckle in uniform areas)
-    const int flat = std::min(48, std::max(24, maxRange * 18 / 100));
+    // The limit follows the sensor noise (a flat 8x8 block spans about five
+    // sigma), so that clean low-contrast symbols are not mistaken for flat areas.
+    (void)maxRange;
+    const int flat = std::min(48, std::max(24, (int)(5.0f * noise + 7.0f)));
     for (int by = 0; by < bh; by++)
         for (int bx = 0; bx < bw; bx++) {
             size_t i = (size_t)by * bw + bx;

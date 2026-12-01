@@ -974,6 +974,8 @@ struct Ctx {
     std::vector<Tried> tried;   // hypotheses that already went through the full pipeline
     int heavyBudget = 0;        // remaining refine + deblur attempts
     int heavyBudgetInit = 0;
+    float noise = 0;            // estimated sensor noise sigma of the input
+    bool lastPlausible = true;  // did the last tryVersion pass the function pattern check?
     bool allowPairs = false;    // also try symbols with a hidden finder (second pass)
     bool trace = false;
 };
@@ -1003,7 +1005,9 @@ bool tryVersion(Ctx& c, P2 tl, P2 tr, P2 bl, P2 br, int ver, bool directOnly, Re
     Homog H;
     if (!quadToHomog(q, N, H)) return false;
     // cheap plausibility check before any search or full sampling
+    c.lastPlausible = false;
     if (funcScore(im, H, tp, 1) < 0.15f) return false;
+    c.lastPlausible = true;
     if (ver >= 2) {
         P2 guess, gx, gy;
         H.map(N - 6.5f, N - 6.5f, guess.x, guess.y);
@@ -1043,7 +1047,7 @@ bool tryVersion(Ctx& c, P2 tl, P2 tr, P2 bl, P2 br, int ver, bool directOnly, Re
             if (decodeDirect(z, vi, res)) return finish("mesh");
         }
     }
-    if (directOnly || c.opt.effort <= 0) return false;
+    if (directOnly) return false;
     for (const Tried& t : c.tried) {
         float tol = 0.35f * msPx + 0.3f;
         if (t.ver == ver && std::hypot(t.tl.x - tl.x, t.tl.y - tl.y) < tol &&
@@ -1213,7 +1217,14 @@ bool tryTriple(Ctx& c, const std::vector<Finder>& fs, std::vector<FitEntry>& fit
         int vA = (int)std::lround((0.5f * (du + dv) / m + 7 - 17) / 4);
         vA = std::min(40, std::max(1, vA));
         P2 para{tr.x + bl.x - tl.x, tr.y + bl.y - tl.y};
+        c.lastPlausible = true;
         if (tryVersion(c, tl, tr, bl, para, vA, true, res, hint)) return true;
+        // Three finders of similar size that do not even roughly look like a
+        // symbol together are dropped here (strong perspective goes on: its
+        // parallelogram guess is too crude to judge by).
+        float mn = std::min(fs[ia].ms, std::min(fs[ib].ms, fs[ic].ms));
+        float mx = std::max(fs[ia].ms, std::max(fs[ib].ms, fs[ic].ms));
+        if (!c.lastPlausible && mx < 1.35f * mn) return false;
     }
     // Stage B: local affine frame of every finder (precise centres and module vectors).
     const int idx[3] = {ia, ib, ic};
@@ -1505,7 +1516,11 @@ bool scanAt(Ctx& c, const Img& det, float scale, int binMode, std::vector<Result
         findFindersBlob(det, fs);
     } else {
         std::vector<uint8_t> bin;
-        if (binMode == 0) binarize(det, bin);
+        // noise left in this detection image: halved per pyramid level, about a
+        // third after the 3x3 smoothing
+        float dn = c.noise * std::min(1.0f, scale);
+        if (scale == 1.0f && det.d != c.im.d) dn *= 0.4f;
+        if (binMode == 0) binarize(det, bin, dn);
         else binarizeMean(det, bin, binMode);
         tBin = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         findFinders(bin.data(), det.w, det.h, fs);
@@ -1517,7 +1532,9 @@ bool scanAt(Ctx& c, const Img& det, float scale, int binMode, std::vector<Result
     if (fs.empty()) return false;
     // quality: fraction of the expected confirming scan lines (3 modules high)
     auto quality = [](const Finder& f) { return std::min(1.0f, f.count / (2.5f * f.ms)); };
-    const bool crowded = binMode >= 0 && fs.size() > 24;
+    // check the candidates against the grey image when there are many, and
+    // always in fast mode (keeps frames without a symbol cheap)
+    const bool crowded = binMode >= 0 && (fs.size() > 24 || c.opt.effort == 0);
     const size_t maxF = (c.opt.multi || crowded) ? 240 : 40;
     if (fs.size() > maxF) {
         std::partial_sort(fs.begin(), fs.begin() + maxF, fs.end(), [&](const Finder& a, const Finder& b) {
@@ -1561,7 +1578,7 @@ bool scanAt(Ctx& c, const Img& det, float scale, int binMode, std::vector<Result
         std::vector<float> keepQ;
         for (size_t i = 0; i < fs.size(); i++) {
             float sc = screenFinder(c.im, fs[i].x, fs[i].y, fs[i].ms);
-            if (sc < 0.4f) continue;
+            if (sc < (fs.size() > 24 ? 0.4f : 0.3f)) continue;
             keepF.push_back(fs[i]);
             keepQ.push_back(std::min(1.0f, sc * qual[i] + 0.2f));
         }
@@ -1620,7 +1637,7 @@ bool scanAt(Ctx& c, const Img& det, float scale, int binMode, std::vector<Result
     TRACE(" %d tries, level done at %.2f ms\n", tries,
           std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
     // Symbols with a hidden finder: pairs of well supported finders.
-    if (c.opt.effort >= 1 && binMode >= 0 && c.allowPairs) {
+    if (binMode >= 0 && c.allowPairs) {
         std::vector<int> good;
         for (size_t i = 0; i < fs.size(); i++)
             if (!used[i] && qual[i] >= 0.5f && fs[i].ms * scale >= 1.5f) good.push_back((int)i);
@@ -1681,9 +1698,13 @@ void scanCore(const Img& im, const Options& opt, std::vector<Result>& results,
     c.im = im;
     c.opt = opt;
     c.collect = collect;
-    c.heavyBudget = c.heavyBudgetInit = opt.effort >= 2 ? 14 : 6;
+    c.heavyBudget = c.heavyBudgetInit = opt.effort >= 2 ? 14 : (opt.effort == 1 ? 6 : 2);
     c.trace = getenv("FQR_TRACE") != nullptr;
-    c.allowPairs = opt.effort >= 1;
+    c.allowPairs = true;
+    if (pass1Only && opt.effort == 0) {  // negative image in fast mode: plain attempts only
+        c.heavyBudget = c.heavyBudgetInit = 0;
+        c.allowPairs = false;
+    }
 
     // Image pyramid. Detection runs on reduced copies (cheap, less noise,
     // handles very large modules); decoding always samples the original pixels.
@@ -1694,6 +1715,7 @@ void scanCore(const Img& im, const Options& opt, std::vector<Result>& results,
     // Noisy input: detect on smoothed copies as well. Strong noise also needs
     // a smoothed base for the pyramid.
     const float noise = estimateNoise(im);
+    c.noise = noise;
     const bool wantSmooth = noise >= 5.0f;
     Img smooth{};
     auto getSmooth = [&]() -> const Img& {  // computed on first use
