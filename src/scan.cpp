@@ -1478,14 +1478,17 @@ void scanImpl(const Img& im, const Options& opt, std::vector<Result>& results,
     Img lv[7];
     int nl = 1;
     lv[0] = im;
-    // Noisy input: detect on a smoothed copy (the pyramid is built from it too).
+    // Noisy input: detect on smoothed copies as well. Strong noise also needs
+    // a smoothed base for the pyramid.
     const float noise = estimateNoise(im);
-    if (noise >= 6.0f) {
+    Img smooth{};
+    if (noise >= 5.0f) {
         boxBlur3(im, den);
-        lv[0] = den.img();
+        smooth = den.img();
         if (noise >= 30.0f) {
-            boxBlur3(lv[0], den2);
-            lv[0] = den2.img();
+            boxBlur3(smooth, den2);
+            smooth = den2.img();
+            lv[0] = smooth;
         }
     }
     TRACE("noise estimate %.1f\n", noise);
@@ -1500,6 +1503,17 @@ void scanImpl(const Img& im, const Options& opt, std::vector<Result>& results,
     // Pass 1: plain run-length detection, coarse to fine.
     for (int k = nl - 1; k >= 0; k--) {
         if (k == 0 && nl > 1 && opt.effort == 0 && pixels(0) > 2.5e6) break;
+        if (k == 0 && smooth.d && noise < 30.0f) {
+            // full resolution: raw and smoothed, the likelier one first
+            const Img first = noise >= 12.0f ? smooth : im, second = noise >= 12.0f ? im : smooth;
+            if (done()) {  // looking for further symbols only: one pass, without the noise speckle
+                scanAt(c, noise >= 8.0f ? smooth : im, 1.0f, 0, results);
+                continue;
+            }
+            if (scanAt(c, first, 1.0f, 0, results)) return;
+            if (!done() && scanAt(c, second, 1.0f, 0, results)) return;
+            continue;
+        }
         if (scanAt(c, lv[k], 1.0f / (1 << k), 0, results)) return;
     }
     if (done() || opt.effort <= 0) return;
@@ -1509,19 +1523,22 @@ void scanImpl(const Img& im, const Options& opt, std::vector<Result>& results,
     while (b + 1 < nl && pixels(b) > 1.6e6) b++;
     const float bs = 1.0f / (1 << b);
     Buf up, blur;
-    if (noise >= 6.0f && scanAt(c, im, 1.0f, 0, results)) return;  // in case smoothing hurt
+    if (noise >= 30.0f && scanAt(c, im, 1.0f, 0, results)) return;  // in case smoothing hurt
     if (done()) return;
     if (pixels(b) <= 1.2e6) {  // tiny modules: detect on an enlarged copy
         upscale(lv[b], 2, up);
         if (scanAt(c, up.img(), 2.0f * bs, 0, results) || done()) return;
     }
     if (opt.effort <= 1) return;
+    // low contrast / strong illumination gradients: local-mean binarization
+    if (scanAt(c, lv[b], bs, 12, results) || done()) return;
     int bb = b;  // heavy blur: blob detector (on at most ~0.7 MP)
     while (bb + 1 < nl && pixels(bb) > 7e5) bb++;
     if (scanAt(c, lv[bb], 1.0f / (1 << bb), -1, results) || done()) return;
-    boxBlur3(lv[b], blur);  // sensor noise
-    if (scanAt(c, blur.img(), bs, 0, results) || done()) return;
-    if (scanAt(c, lv[b], bs, 12, results) || done()) return;
+    if (!smooth.d) {  // sensor noise below the estimate threshold
+        boxBlur3(lv[b], blur);
+        if (scanAt(c, blur.img(), bs, 0, results) || done()) return;
+    }
     if (pixels(b) <= 4e5) {
         upscale(lv[b], 3, up);
         if (scanAt(c, up.img(), 3.0f * bs, 0, results)) return;
