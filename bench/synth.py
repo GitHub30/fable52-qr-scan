@@ -24,7 +24,7 @@ def qr_matrix(text, error="M", version=None):
 def render(matrix, module_px, canvas=(240, 240), blur=0.0, noise=0.0, rotation=0.0,
            tilt=0.0, contrast=1.0, gradient=0.0, offset=(0.0, 0.0), jpeg=0, seed=0,
            bg=None, ss=4, motion=0.0, motion_angle=None, shadow=0.0, glare=0.0, invert=False,
-           saltpepper=0.0, defocus=0.0):
+           saltpepper=0.0, defocus=0.0, bow=0.0):
     """Render a degraded view.
 
     module_px : module size in output pixels
@@ -37,6 +37,7 @@ def render(matrix, module_px, canvas=(240, 240), blur=0.0, noise=0.0, rotation=0
     invert    : light-on-dark symbol
     saltpepper: fraction of pixels replaced by black or white
     defocus   : radius in output pixels of a disk-shaped point spread function (out-of-focus lens)
+    bow       : curved surface: the rows are bent into arcs, by this fraction of the symbol width
     """
     rs = np.random.RandomState(seed)
     n = matrix.shape[0]
@@ -44,6 +45,12 @@ def render(matrix, module_px, canvas=(240, 240), blur=0.0, noise=0.0, rotation=0
     src_px = 8
     full = np.pad(matrix, q)
     src = (255 - 255 * np.kron(full, np.ones((src_px, src_px), np.uint8))).astype(np.uint8)
+    if bow:
+        hh, ww = src.shape
+        bx, by = np.meshgrid(np.arange(ww, dtype=np.float32), np.arange(hh, dtype=np.float32))
+        bt = bx / ww * 2 - 1
+        src = cv2.remap(src, bx, by + np.float32(bow * ww) * (1 - bt * bt), cv2.INTER_LINEAR,
+                        borderMode=cv2.BORDER_CONSTANT, borderValue=255)
     side = (n + 2 * q)
     W, H = canvas
     # module coords -> output pixel coords

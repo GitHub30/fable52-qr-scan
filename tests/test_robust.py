@@ -26,6 +26,7 @@ def main():
         ("noise sigma 70", dict(module_px=3, noise=70), 0.9),
         ("perspective", dict(module_px=6, tilt=0.4, noise=5), 0.9),
         ("version 10", dict(module_px=2, blur=0.6, noise=8, version=10), 0.8),
+        ("label on a curved surface (rows bent by 3 %)", dict(module_px=4, bow=0.03, noise=4), 0.9),
         ("hard shadow edge across the symbol", dict(module_px=4, shadow=0.75, noise=5), 0.9),
         ("40 grey levels under a hard shadow", dict(module_px=4.5, contrast=0.16, shadow=0.5, gradient=0.5, noise=3), 0.85),
         ("the same, light on dark", dict(module_px=4.5, contrast=0.16, shadow=0.4, invert=True, noise=3), 0.85),
@@ -49,6 +50,30 @@ def main():
             got = got or any(x.text == text for x in res)
         fused += got
     check("multi-frame fusion", fused >= 10 and fused > single, f"single {single}/12 fused {fused}/12")
+
+    # frames in which the symbol cannot even be found: the aligned average of the frames is read
+    cfg = dict(module_px=3, blur=2.8, noise=8)
+    single = fused = 0
+    for s in range(8):
+        text, ver, imgs = synth.make_case(s, frames=4, jitter=1.5, **cfg)
+        single += text in [x.text for x in fqr.scan(imgs[0])]
+        mf = fqr.MultiFrameScanner()
+        got = False
+        for im in imgs:
+            res = mf.feed(im)
+            assert all(x.text == text for x in res), "multi-frame misread"
+            got = got or any(x.text == text for x in res)
+        fused += got
+    check("multi-frame image stack (strong blur with noise)", fused >= 7 and fused > single,
+          f"single {single}/8 within 4 frames {fused}/8")
+    # a new scene must not be mixed into the stack
+    a = synth.make_case(1, module_px=3, blur=2.8, noise=8, frames=2, jitter=1.0)
+    b = synth.make_case(2, module_px=3, blur=2.8, noise=8, frames=3, jitter=1.0)
+    mf = fqr.MultiFrameScanner()
+    texts = set()
+    for im in list(a[2]) + list(b[2]):
+        texts |= {x.text for x in mf.feed(im)}
+    check("multi-frame: change of scene gives no wrong text", texts <= {a[0], b[0]}, repr(texts))
 
     # several symbols in one image
     canvas = np.full((300, 520), 200, np.uint8)

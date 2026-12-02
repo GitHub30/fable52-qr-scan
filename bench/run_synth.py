@@ -30,6 +30,8 @@ SWEEPS = [
      [(str(n), dict(module_px=3, noise=n)) for n in (20, 40, 60, 80, 110)]),
     ("perspective strength at 4 px/module (noise 4)",
      [(str(t), dict(module_px=4, tilt=t, noise=4)) for t in (0.2, 0.4, 0.6)]),
+    ("curved surface: rows bent by a fraction of the symbol width, at 4 px/module (noise 4)",
+     [(str(b), dict(module_px=4, bow=b, noise=4)) for b in (0.02, 0.03, 0.04)]),
     ("low contrast at 3 px/module (uneven lighting 0.6, noise 4)",
      [(str(c), dict(module_px=3, contrast=c, gradient=0.6, noise=4)) for c in (0.3, 0.15, 0.08)]),
     ("lighting at 4 to 4.5 px/module",

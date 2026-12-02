@@ -53,6 +53,11 @@ FAMILIES = collections.OrderedDict([
     ("g_tilt04", dict(module_px=4, tilt=0.4, noise=4)),
     ("g_v10", dict(module_px=2, blur=0.6, noise=8, version=10)),
     ("g_lowc", dict(module_px=3, contrast=0.15, gradient=0.6, noise=4)),
+    # 20 grey levels under uneven lighting
+    ("lowc_008", dict(module_px=3, contrast=0.08, gradient=0.6, noise=4)),
+    # label on a curved surface
+    ("bow_03", dict(module_px=4, bow=0.03, noise=4)),
+    ("bow_04", dict(module_px=4, bow=0.04, noise=4)),
 ])
 EFFORT = 2
 
@@ -76,8 +81,11 @@ def _run(job):
     return name, cid, ok, len(expected), bad, dt
 
 
+BASE = None   # --base: first seed of the x families (default 0, or 5000 with --holdout)
+
+
 def jobs_x(sel, holdout, n):
-    base = 5000 if holdout else 0
+    base = BASE if BASE is not None else (5000 if holdout else 0)
     for fam, cfg in FAMILIES.items():
         if sel and fam not in sel:
             continue
@@ -139,7 +147,7 @@ def _run_real(path):
 
 
 def main():
-    global EFFORT
+    global EFFORT, BASE
     ap = argparse.ArgumentParser()
     ap.add_argument("set", choices=["x", "n", "q", "real"])
     ap.add_argument("sel", nargs="?", default="")
@@ -149,8 +157,10 @@ def main():
     ap.add_argument("--fails", action="store_true")
     ap.add_argument("--only", type=int, default=None)
     ap.add_argument("--procs", type=int, default=2)
+    ap.add_argument("--base", type=int, default=None)
     a = ap.parse_args()
     EFFORT = a.effort
+    BASE = a.base
     sel = [x for x in a.sel.split(",") if x]
     if a.set == "real":
         root = os.environ.get("BOOF_DIR", "")

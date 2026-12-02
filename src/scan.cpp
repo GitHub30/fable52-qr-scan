@@ -773,6 +773,64 @@ bool flattenShadow(std::vector<float>& v, int N, bool negative) {
     return true;
 }
 
+// A symbol on a curved surface (a label on a bottle or a can): its rows, or its
+// columns, are bent into arcs. Versions with a single alignment pattern have
+// no mesh to follow that, so the bend is modelled directly: module (u, v) is
+// found at (u + cu N g(v), v + cv N g(u)), where g is a parabola that vanishes
+// at the centres of the finder patterns (those fix the homography). cu and cv
+// are searched for the best correlation with the function patterns; the
+// result is returned as a displacement mesh. False if the symbol is flat.
+bool findBow(const Img& im, const Homog& H, int N, const TPts& tp, Mesh& mesh) {
+    const int n = (int)tp.x.size();
+    const float a = 3.5f, span = (float)N - 2 * a;
+    auto g = [&](float t) {  // 0 at the finder centres, 1 half way between them
+        const float q = (t - a) / span;
+        return 4.0f * q * (1.0f - q);
+    };
+    std::vector<float> gx(n), gy(n), mx(n), my(n);
+    for (int i = 0; i < n; i++) { gx[i] = g(tp.x[i]); gy[i] = g(tp.y[i]); }
+    auto score = [&](float cu, float cv) {
+        for (int i = 0; i < n; i++) {
+            mx[i] = tp.x[i] + cu * N * gy[i];
+            my[i] = tp.y[i] + cv * N * gx[i];
+        }
+        return templateScore(im, H, mx.data(), my.data(), tp.t.data(), tp.w.data(), n, 1);
+    };
+    const float flat = score(0, 0);
+    float cu = 0, cv = 0, best = flat;
+    for (int round = 0; round < 2; round++) {
+        for (int axis = 0; axis < 2; axis++) {
+            const float step = round == 0 ? 0.01f : 0.004f;
+            const int span2 = round == 0 ? 5 : 2;
+            const float c0 = axis ? cv : cu;
+            float bc = c0;
+            for (int k = -span2; k <= span2; k++) {
+                if (k == 0) continue;
+                const float c = c0 + k * step;
+                const float sc = axis ? score(cu, c) : score(c, cv);
+                if (sc > best + 1e-4f) { best = sc; bc = c; }
+            }
+            (axis ? cv : cu) = bc;
+        }
+    }
+    if (best < flat + 0.03f || std::max(std::fabs(cu), std::fabs(cv)) < 0.006f) return false;
+    // displacement mesh in pixels on a 7 x 7 grid of nodes
+    mesh.na = 7;
+    mesh.pos.resize(7);
+    mesh.off.resize(49);
+    for (int i = 0; i < 7; i++) mesh.pos[i] = (float)N * i / 6;
+    for (int j = 0; j < 7; j++)
+        for (int i = 0; i < 7; i++) {
+            const float u = mesh.pos[i], v = mesh.pos[j];
+            float x0, y0, x1, y1;
+            H.map(u, v, x0, y0);
+            H.map(u + cu * N * g(v), v + cv * N * g(u), x1, y1);
+            mesh.off[(size_t)j * 7 + i] = P2{x1 - x0, y1 - y0};
+        }
+    mesh.found = 49;
+    return true;
+}
+
 // Locate every alignment pattern starting from the global homography. Nodes
 // are visited row by row and predicted from already located neighbours, so
 // smooth deviations from the homography are followed across the symbol.
@@ -2473,6 +2531,16 @@ bool tryVersion(Ctx& c, P2 tl, P2 tr, P2 bl, P2 br, int ver, bool directOnly, Re
         }
     }
     if (decodeDirect(z, vi, res)) return finish("refined");
+    if (!useMesh && ver >= 2 && msPx >= 2.0f) {  // a curved surface, where no alignment mesh follows it
+        Mesh bow;
+        if (findBow(im, H, N, tp, bow)) {
+            std::vector<float> sb, zw;
+            sampleGrid(im, H, N, msPx, sb, &bow);
+            normalizeSamples(sb, N, zw);
+            TRACE("  v%d bowed grid\n", ver);
+            if (decodeDirect(zw, vi, res)) return finish("bowed");
+        }
+    }
     {  // the later stages keep the plain samples: the closing is too rough for the blur model
         std::vector<float> flat(samples), zf;
         if (flattenShadow(flat, N, c.negative)) {
@@ -3660,13 +3728,17 @@ void scanCore(const Img& im, const Options& opt, std::vector<Result>& results,
         Buf nrm, flat, white;
         for (int k = nl - 1; k >= kb && !finished(); k--) {
             if (std::min(lv[k].w, lv[k].h) < 100) continue;
-            const float nk = noise / (float)(1 << k);  // noise left at this level
+            // At full resolution a noisy image is smoothed first: the gain that
+            // brings 20 grey levels up to full contrast does the same to the noise.
+            const bool pre = k == 0 && noise >= 2.5f && noise < 30.0f;  // (from 30 on lv[0] is smoothed already)
+            const Img& src = pre ? getSmooth() : lv[k];
+            const float nk = (pre ? noise / 3 : noise) / (float)(1 << k);  // noise left at this level
             const float smin = std::max(5.0f, 6.0f * nk);
             // white level from the next coarser level where there is one
             const int sh = k + 1 < nl ? 1 : 0;
             closeGray(lv[k + sh], sh ? 4 : 8, white.d);
             white.w = lv[k + sh].w; white.h = lv[k + sh].h;
-            flatField(lv[k], white.img(), sh, c.negative, flat.d);
+            flatField(src, white.img(), sh, c.negative, flat.d);
             flat.w = lv[k].w; flat.h = lv[k].h;
             normalizeContrast(flat.img(), 14, smin, nrm.d);
             nrm.w = lv[k].w; nrm.h = lv[k].h;
@@ -3813,11 +3885,102 @@ struct MultiFrameScanner::Impl {
         float quad[8];
     };
     std::vector<Track> tracks;
+    // Image stack: the frames themselves, aligned by their translation and
+    // averaged. It is what remains when no single frame is good enough even
+    // to find the symbol (strong blur with noise): the average has the blur
+    // of one frame and a fraction of its noise.
+    int sw = 0, sh = 0, stackN = 0;
+    std::vector<float> acc;      // sum of the aligned frames, in the coordinates of the first one
 };
 
 MultiFrameScanner::MultiFrameScanner(const Options& opt) : impl_(new Impl) { impl_->opt = opt; }
 MultiFrameScanner::~MultiFrameScanner() = default;
-void MultiFrameScanner::reset() { impl_->tracks.clear(); }
+void MultiFrameScanner::reset() {
+    impl_->tracks.clear();
+    impl_->stackN = 0;
+}
+
+namespace {
+// box-reduced float copy (factor f) of a w x h image
+void reduceBox(const float* src, int w, int h, int f, std::vector<float>& out, int& ow, int& oh) {
+    ow = w / f; oh = h / f;
+    out.assign((size_t)ow * oh, 0.0f);
+    for (int y = 0; y < oh * f; y++) {
+        const float* p = src + (size_t)y * w;
+        float* o = out.data() + (size_t)(y / f) * ow;
+        for (int x = 0; x < ow * f; x++) o[x / f] += p[x];
+    }
+    const float inv = 1.0f / (f * f);
+    for (float& v : out) v *= inv;
+}
+
+// correlation coefficient of a and b shifted by (dx, dy): b(x + dx, y + dy) against a(x, y)
+double shiftCorr(const std::vector<float>& a, const std::vector<float>& b, int w, int h, int dx, int dy, int margin) {
+    double sa = 0, sb = 0, saa = 0, sbb = 0, sab = 0;
+    long n = 0;
+    for (int y = margin; y < h - margin; y++) {
+        const float* pa = a.data() + (size_t)y * w;
+        const float* pb = b.data() + (size_t)(y + dy) * w + dx;
+        for (int x = margin; x < w - margin; x++) {
+            const double u = pa[x], v = pb[x];
+            sa += u; sb += v; saa += u * u; sbb += v * v; sab += u * v;
+        }
+        n += w - 2 * margin;
+    }
+    if (n <= 0) return -2;
+    const double va = saa - sa * sa / n, vb = sbb - sb * sb / n;
+    return (va > 1e-9 && vb > 1e-9) ? (sab - sa * sb / n) / std::sqrt(va * vb) : -2;
+}
+
+// Translation of frame `b` against the reference `a` (both w x h): the content
+// of a at (x, y) is found in b at (x + dx, y + dy). Coarse to fine on box
+// reductions, then a parabola through the correlation for the fraction of a
+// pixel. False if the shift runs into the search limit (not the same scene).
+bool alignShift(const std::vector<float>& a, const std::vector<float>& b, int w, int h, float& dx, float& dy) {
+    int ix = 0, iy = 0;
+    std::vector<float> ra, rb;
+    for (int f : {4, 2, 1}) {
+        if (f > 1 && std::min(w, h) / f < 48) continue;
+        int rw = w, rh = h;
+        const std::vector<float>* pa = &a;
+        const std::vector<float>* pb = &b;
+        if (f > 1) {
+            reduceBox(a.data(), w, h, f, ra, rw, rh);
+            reduceBox(b.data(), w, h, f, rb, rw, rh);
+            pa = &ra; pb = &rb;
+        }
+        const int cx = ix / f, cy = iy / f, R = f == 4 ? 4 : 2, margin = std::abs(cx) + std::abs(cy) + R + 2;
+        if (rw <= 2 * margin + 8 || rh <= 2 * margin + 8) return false;
+        double best = -3, cc[3][3] = {{0}};
+        int bx = 0, by = 0;
+        auto corr = [&](int sx, int sy) {
+            // only shifts that keep the window inside the image
+            if (std::abs(sx) > margin - 1 || std::abs(sy) > margin - 1) return -2.0;
+            return shiftCorr(*pa, *pb, rw, rh, sx, sy, margin);
+        };
+        for (int sy = -R; sy <= R; sy++)
+            for (int sx = -R; sx <= R; sx++) {
+                const double v = corr(cx + sx, cy + sy);
+                if (v > best) { best = v; bx = cx + sx; by = cy + sy; }
+            }
+        if (std::abs(bx - cx) == R || std::abs(by - cy) == R) {
+            if (f == 4) return false;  // at the limit of the coarse search: a different scene
+        }
+        ix = bx * f; iy = by * f;
+        if (f == 1) {
+            for (int j = -1; j <= 1; j++)
+                for (int i = -1; i <= 1; i++) cc[j + 1][i + 1] = corr(bx + i, by + j);
+            auto vertex = [](double l, double c, double r) {
+                const double den = l - 2 * c + r;
+                return (den < -1e-12 && l > -1.5 && r > -1.5) ? std::max(-0.5, std::min(0.5, 0.5 * (l - r) / den)) : 0.0;
+            };
+            dx = (float)(bx + vertex(cc[1][0], cc[1][1], cc[1][2]));
+            dy = (float)(by + vertex(cc[0][1], cc[1][1], cc[2][1]));
+        }
+    }
+    return true;
+}
+} // namespace
 
 // centre and mean side of a quad
 static void quadPlace(const float* q, float& cx, float& cy, float& side) {
@@ -3915,6 +4078,57 @@ std::vector<Result> MultiFrameScanner::feed(const uint8_t* gray, int width, int 
         }
     }
     if (s.tracks.size() > 16) s.tracks.erase(s.tracks.begin(), s.tracks.begin() + (s.tracks.size() - 16));
+
+    // Image stack (frames of up to 2 megapixels).
+    const Img im{gray, width, height, stride};
+    if (im.d && width >= 32 && height >= 32 && stride >= width && (double)width * height <= 2.1e6) {
+        std::vector<float> cur((size_t)width * height);
+        for (int y = 0; y < height; y++) {
+            const uint8_t* p = gray + (size_t)y * stride;
+            float* o = cur.data() + (size_t)y * width;
+            for (int x = 0; x < width; x++) o[x] = p[x];
+        }
+        float dx = 0, dy = 0;
+        bool joined = false;
+        if (s.stackN > 0 && s.stackN < 32 && s.sw == width && s.sh == height) {
+            std::vector<float> mean(s.acc.size());
+            const float inv = 1.0f / s.stackN;
+            for (size_t i = 0; i < mean.size(); i++) mean[i] = s.acc[i] * inv;
+            joined = alignShift(mean, cur, width, height, dx, dy);
+        }
+        if (joined) {
+            // add the frame, moved back onto the first one
+            const Img ci{gray, width, height, stride};
+            for (int y = 0; y < height; y++) {
+                float* o = s.acc.data() + (size_t)y * width;
+                for (int x = 0; x < width; x++) o[x] += bil(ci, x + 0.5f + dx, y + 0.5f + dy);
+            }
+            s.stackN++;
+        } else {
+            s.acc.swap(cur);
+            s.sw = width; s.sh = height; s.stackN = 1;
+        }
+        // Scan the average when the frame itself gave nothing, at frame counts
+        // that each lower the noise by a useful step.
+        static const int when[] = {2, 3, 4, 6, 8, 11, 16, 22, 31};
+        const bool due = std::find(std::begin(when), std::end(when), s.stackN) != std::end(when);
+        if (results.empty() && due && s.opt.effort >= 1) {
+            std::vector<uint8_t> avg((size_t)width * height);
+            const float inv = 1.0f / s.stackN;
+            for (size_t i = 0; i < avg.size(); i++) avg[i] = (uint8_t)std::min(255.0f, s.acc[i] * inv + 0.5f);
+            std::vector<Result> sr;
+            scanImpl(Img{avg.data(), width, height, width}, s.opt, sr, nullptr);
+            for (Result& r : sr) {
+                r.framesUsed = s.stackN;
+                for (int i = 0; i < 4; i++) {  // into the coordinates of this frame
+                    r.corners[2 * i] += dx;
+                    r.corners[2 * i + 1] += dy;
+                }
+                results.push_back(std::move(r));
+            }
+            if (!sr.empty()) s.stackN = 0;  // read: the next symbol starts a new stack
+        }
+    }
     for (Result& r : results) orderCorners(r);
     return results;
 }
