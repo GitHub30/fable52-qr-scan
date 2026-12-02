@@ -1,0 +1,907 @@
+{
+  "ja": {
+    "lang_name": "日本語",
+    "html_lang": "ja",
+    "og_locale": "ja_JP",
+    "path": "",
+    "title": "QRコードリーダー|カメラで読み取る無料Webアプリ - fqr Scan",
+    "description": "ブラウザだけで使える無料のQRコードリーダー。カメラや画像から、小さい・ぼけた・暗いQRコードも高精度に読み取ります。映像は端末の外に送信されず、オフラインでも動くPWAです。",
+    "app_name": "fqr Scan - QRコードリーダー",
+    "short_name": "fqr Scan",
+    "h1": "カメラでQRコードをスキャン",
+    "lead": "インストール不要。小さい・ぼけた・暗いQRコードに強い読み取りエンジン「fqr」が、ブラウザの中だけで動きます。映像が端末の外に出ることはありません。",
+    "skip": "スキャナーへ移動",
+    "nav_label": "サイト設定",
+    "language": "言語",
+    "theme": "テーマ",
+    "theme_auto": "自動",
+    "theme_light": "ライト",
+    "theme_dark": "ダーク",
+    "install": "アプリをインストール",
+    "scanner_label": "QRコードスキャナー",
+    "start_camera": "カメラを起動",
+    "stop_camera": "カメラを停止",
+    "pick_image": "画像から読み取る",
+    "torch": "ライト",
+    "flip": "カメラ切替",
+    "zoom": "ズーム",
+    "history": "履歴",
+    "settings": "設定",
+    "close": "閉じる",
+    "frame_hint": "QRコードを枠の中に写してください",
+    "drop_hint": "画像をここにドロップ、または貼り付けでも読み取れます",
+    "privacy_note": "映像と画像はこの端末の中だけで処理され、どこにも送信されません。",
+    "status_idle": "カメラを起動するか、画像を選んでください。",
+    "status_loading": "読み取りエンジンを準備しています…",
+    "status_starting": "カメラを起動しています…",
+    "status_scanning": "スキャン中…",
+    "status_image": "画像を解析しています…",
+    "status_found": "QRコードを読み取りました。",
+    "no_code_in_image": "この画像からQRコードを読み取れませんでした。QRコードが大きく写るように切り抜くか、明るい画像でお試しください。",
+    "err_permission": "カメラの使用が許可されていません。ブラウザのアドレスバーやサイト設定からカメラを許可して、もう一度お試しください。",
+    "err_notfound": "カメラが見つかりません。「画像から読み取る」をお使いください。",
+    "err_inuse": "カメラを使用できません。ほかのアプリがカメラを使っていないか確認してください。",
+    "err_insecure": "カメラはHTTPSの安全な接続でのみ利用できます。",
+    "err_unsupported": "このブラウザはカメラに対応していません。Safari や Chrome で開くか、「画像から読み取る」をお使いください。",
+    "err_engine": "読み取りエンジンを読み込めませんでした。通信状態を確認して再読み込みしてください。",
+    "err_image": "画像を開けませんでした。",
+    "err_generic": "エラーが発生しました。",
+    "result_title": "読み取り結果",
+    "kind_url": "URL",
+    "kind_text": "テキスト",
+    "kind_wifi": "Wi-Fi",
+    "kind_email": "メール",
+    "kind_tel": "電話番号",
+    "kind_sms": "SMS",
+    "kind_geo": "位置情報",
+    "kind_contact": "連絡先",
+    "kind_event": "予定",
+    "wifi_ssid": "ネットワーク名(SSID)",
+    "wifi_password": "パスワード",
+    "wifi_security": "暗号化",
+    "copy": "コピー",
+    "copy_password": "パスワードをコピー",
+    "copied": "コピーしました",
+    "open_link": "リンクを開く",
+    "open_app": "アプリで開く",
+    "share": "共有",
+    "scan_again": "続けてスキャン",
+    "link_caution": "開く前に接続先のドメインを確認してください:",
+    "blocked_scheme": "安全のため、この種類のリンクは開けません。内容をコピーしてご確認ください。",
+    "details": "コードの詳細",
+    "d_symbol": "種類",
+    "d_ec": "誤り訂正",
+    "d_bytes": "バイト数",
+    "d_frames": "使用フレーム",
+    "d_time": "処理時間",
+    "history_title": "スキャン履歴",
+    "history_empty": "まだ履歴はありません。",
+    "history_clear": "履歴をすべて削除",
+    "history_note": "履歴はこの端末のブラウザにだけ保存されます。",
+    "settings_title": "設定",
+    "set_continuous": "連続スキャン(結果を閉じずに次々読み取る)",
+    "set_vibrate": "読み取り時に振動で知らせる",
+    "set_history": "履歴を保存する",
+    "update_available": "新しいバージョンがあります。",
+    "reload": "更新",
+    "offline_ready": "オフラインでも使えるようになりました。",
+    "features_title": "特長",
+    "features": [
+      [
+        "小さい・ぼけたコードに強い",
+        "1モジュールが約1ピクセルの極小コード、ピンぼけや手ぶれ、ノイズ、低コントラスト、影、曲面、斜めからの撮影まで読み取りを粘ります。"
+      ],
+      [
+        "映像は端末の外に出ない",
+        "読み取りはすべてブラウザ内のWebAssemblyで行います。画像や結果をサーバーへ送信せず、アクセス解析や広告もありません。"
+      ],
+      [
+        "オフラインで動くPWA",
+        "一度開けば電波のない場所でも使えます。ホーム画面に追加すれば、全画面のアプリとして起動します。"
+      ],
+      [
+        "ライト・ズーム・カメラ切替",
+        "暗い場所ではライト、遠いコードにはズーム。複数のフレームを重ねて、1枚では読めないコードも読み取ります。"
+      ],
+      [
+        "画像からも読み取り",
+        "スクリーンショットや写真を選ぶ、ドラッグ&ドロップする、クリップボードから貼り付ける、のどれでも読み取れます。"
+      ],
+      [
+        "開く前に内容を確認",
+        "URLは接続先のドメインを表示してから開きます。Wi-Fi、連絡先、メール、電話番号なども内容を見やすく表示します。"
+      ]
+    ],
+    "how_title": "使い方",
+    "how": [
+      [
+        "カメラを起動する",
+        "「カメラを起動」を押し、ブラウザの確認画面でカメラの使用を許可します。"
+      ],
+      [
+        "QRコードを写す",
+        "QRコードを枠の中に写します。暗いときはライト、遠いときはズームを使ってください。"
+      ],
+      [
+        "結果を使う",
+        "読み取った内容を確認して、コピー・リンクを開く・共有から選びます。"
+      ]
+    ],
+    "faq_title": "よくある質問",
+    "faq": [
+      [
+        "無料ですか?インストールは必要ですか?",
+        "無料で、インストールも会員登録も不要です。ブラウザで開くだけで使えます。ホーム画面に追加すると、全画面のアプリとして使えます。"
+      ],
+      [
+        "カメラの映像や読み取った内容は送信されますか?",
+        "送信されません。読み取りは端末内のWebAssemblyで完結します。履歴はお使いのブラウザにだけ保存され、設定でオフにすることも、いつでも削除することもできます。"
+      ],
+      [
+        "オフラインで使えますか?",
+        "はい。一度ページを開くと必要なファイルが端末に保存され、通信がなくてもスキャンできます。"
+      ],
+      [
+        "どのコードに対応していますか?",
+        "QRコード(モデル2、バージョン1〜40)とマイクロQRコード(M1〜M4)に対応し、白黒反転や鏡像のコードも読めます。JANコードなどの一次元バーコードやrMQRコードには対応していません。"
+      ],
+      [
+        "うまく読み取れないときは?",
+        "コードが枠の中に大きく写るように近づけ、暗い場所ではライトを点けてください。ピントが合わないときは少し離してズームを使うと読み取りやすくなります。画面に表示されたコードは、明るさを上げると改善します。"
+      ],
+      [
+        "カメラが起動しません。",
+        "ブラウザのサイト設定でカメラが許可されているか確認してください。SNSアプリなどのアプリ内ブラウザではカメラが使えないことがあります。その場合は Safari や Chrome で開いてください。"
+      ],
+      [
+        "QRコードのリンクは安全ですか?",
+        "QRコードの中身は誰でも作れるため、リンク先が安全とは限りません。このアプリは自動でリンクを開かず、接続先のドメインを表示します。心当たりのないドメインは開かないでください。"
+      ]
+    ],
+    "engine_title": "読み取りエンジン fqr について",
+    "engine_body": "fqr は、極小・ぼけ・ノイズに強いことを目標に作られたオープンソースのQRコードデコーダー(C++17)です。このアプリでは WebAssembly(SIMD)にコンパイルして、ブラウザの別スレッドで動かしています。公開の実写ベンチマーク(BoofCV、ラベル1232個)では、ネイティブ版が1160個を読み取りました。計測条件と注意点はベンチマーク文書にまとめています。",
+    "link_source": "ソースコード(GitHub)",
+    "link_bench": "ベンチマーク結果",
+    "footer_note": "QRコードは株式会社デンソーウェーブの登録商標です。",
+    "noscript": "このアプリを使うにはJavaScriptを有効にしてください。",
+    "c_name": "名前",
+    "c_org": "会社・組織",
+    "c_tel": "電話",
+    "c_email": "メール",
+    "c_url": "URL",
+    "e_summary": "件名",
+    "e_start": "開始",
+    "e_end": "終了",
+    "e_location": "場所",
+    "m_to": "宛先",
+    "m_subject": "件名",
+    "m_body": "本文",
+    "g_lat": "緯度",
+    "g_lng": "経度",
+    "page_404": "ページが見つかりません"
+  },
+  "en": {
+    "lang_name": "English",
+    "html_lang": "en",
+    "og_locale": "en_US",
+    "path": "en/",
+    "title": "QR Code Scanner Online - Scan with Your Camera | fqr Scan",
+    "description": "Free QR code scanner that runs in your browser. Reads tiny, blurry and poorly lit QR codes from your camera or an image. Nothing is uploaded, and it works offline as a PWA.",
+    "app_name": "fqr Scan - QR Code Scanner",
+    "short_name": "fqr Scan",
+    "h1": "Scan QR codes with your camera",
+    "lead": "Nothing to install. fqr, a decoding engine built for tiny, blurred and poorly lit codes, runs entirely inside your browser. The video never leaves your device.",
+    "skip": "Skip to the scanner",
+    "nav_label": "Site settings",
+    "language": "Language",
+    "theme": "Theme",
+    "theme_auto": "Auto",
+    "theme_light": "Light",
+    "theme_dark": "Dark",
+    "install": "Install app",
+    "scanner_label": "QR code scanner",
+    "start_camera": "Start camera",
+    "stop_camera": "Stop camera",
+    "pick_image": "Scan an image",
+    "torch": "Torch",
+    "flip": "Switch camera",
+    "zoom": "Zoom",
+    "history": "History",
+    "settings": "Settings",
+    "close": "Close",
+    "frame_hint": "Point the camera at a QR code",
+    "drop_hint": "You can also drop or paste an image here",
+    "privacy_note": "Video and images are processed on this device only and are never uploaded.",
+    "status_idle": "Start the camera or choose an image.",
+    "status_loading": "Preparing the decoder…",
+    "status_starting": "Starting the camera…",
+    "status_scanning": "Scanning…",
+    "status_image": "Analysing the image…",
+    "status_found": "QR code read.",
+    "no_code_in_image": "No QR code could be read from this image. Try cropping it so the code is larger, or use a brighter picture.",
+    "err_permission": "Camera access was not allowed. Allow the camera in your browser's address bar or site settings and try again.",
+    "err_notfound": "No camera was found. Use \"Scan an image\" instead.",
+    "err_inuse": "The camera could not be used. Check that no other app is using it.",
+    "err_insecure": "The camera is only available over a secure (HTTPS) connection.",
+    "err_unsupported": "This browser does not give web pages access to the camera. Open the page in Safari or Chrome, or use \"Scan an image\".",
+    "err_engine": "The decoder could not be loaded. Check your connection and reload the page.",
+    "err_image": "The image could not be opened.",
+    "err_generic": "Something went wrong.",
+    "result_title": "Scan result",
+    "kind_url": "URL",
+    "kind_text": "Text",
+    "kind_wifi": "Wi-Fi",
+    "kind_email": "Email",
+    "kind_tel": "Phone number",
+    "kind_sms": "SMS",
+    "kind_geo": "Location",
+    "kind_contact": "Contact",
+    "kind_event": "Event",
+    "wifi_ssid": "Network name (SSID)",
+    "wifi_password": "Password",
+    "wifi_security": "Security",
+    "copy": "Copy",
+    "copy_password": "Copy password",
+    "copied": "Copied",
+    "open_link": "Open link",
+    "open_app": "Open in app",
+    "share": "Share",
+    "scan_again": "Scan another",
+    "link_caution": "Check the domain before you open it:",
+    "blocked_scheme": "For your safety this kind of link is not opened. Copy the content to inspect it.",
+    "details": "Code details",
+    "d_symbol": "Symbol",
+    "d_ec": "Error correction",
+    "d_bytes": "Bytes",
+    "d_frames": "Frames used",
+    "d_time": "Decode time",
+    "history_title": "Scan history",
+    "history_empty": "No scans yet.",
+    "history_clear": "Delete all history",
+    "history_note": "History is stored only in this browser on this device.",
+    "settings_title": "Settings",
+    "set_continuous": "Continuous scanning (keep reading without closing the result)",
+    "set_vibrate": "Vibrate when a code is read",
+    "set_history": "Save scan history",
+    "update_available": "A new version is available.",
+    "reload": "Update",
+    "offline_ready": "Ready to work offline.",
+    "features_title": "Features",
+    "features": [
+      [
+        "Reads tiny and blurry codes",
+        "Keeps trying where other readers give up: codes at about one pixel per module, defocus and motion blur, noise, low contrast, shadows, curved surfaces and steep angles."
+      ],
+      [
+        "Video stays on your device",
+        "Decoding happens in WebAssembly inside your browser. No image or result is sent to a server, and there are no analytics or ads."
+      ],
+      [
+        "Works offline as a PWA",
+        "After the first visit it works without a connection. Add it to your home screen and it opens as a full-screen app."
+      ],
+      [
+        "Torch, zoom and camera switch",
+        "Turn on the torch in the dark and zoom in on distant codes. Several frames are combined to read codes that no single frame can."
+      ],
+      [
+        "Scan from images too",
+        "Choose a screenshot or photo, drag and drop it, or paste it from the clipboard."
+      ],
+      [
+        "See before you open",
+        "Links are shown with their domain before you open them. Wi-Fi, contacts, email addresses and phone numbers are laid out for easy reading."
+      ]
+    ],
+    "how_title": "How to use",
+    "how": [
+      [
+        "Start the camera",
+        "Press \"Start camera\" and allow camera access when your browser asks."
+      ],
+      [
+        "Point at the QR code",
+        "Hold the code inside the frame. Use the torch when it is dark and the zoom when the code is far away."
+      ],
+      [
+        "Use the result",
+        "Check what was read, then copy it, open the link or share it."
+      ]
+    ],
+    "faq_title": "Frequently asked questions",
+    "faq": [
+      [
+        "Is it free? Do I need to install anything?",
+        "It is free, with no installation and no sign-up. Just open the page in your browser. If you add it to your home screen it runs as a full-screen app."
+      ],
+      [
+        "Are my camera images or results sent anywhere?",
+        "No. Decoding is done by WebAssembly on your device. The history is kept only in your browser; you can switch it off in the settings or delete it at any time."
+      ],
+      [
+        "Does it work offline?",
+        "Yes. Once the page has been opened, the files it needs are stored on your device and you can scan without a connection."
+      ],
+      [
+        "Which codes are supported?",
+        "QR Code (Model 2, versions 1 to 40) and Micro QR Code (M1 to M4), including light-on-dark and mirrored codes. One-dimensional barcodes such as EAN/UPC and rMQR codes are not supported."
+      ],
+      [
+        "What can I do when a code will not scan?",
+        "Move closer so the code fills more of the frame, and switch on the torch in the dark. If the camera cannot focus, move back a little and zoom in instead. For codes on a screen, raise the screen brightness."
+      ],
+      [
+        "The camera does not start.",
+        "Check that the camera is allowed for this site in your browser settings. In-app browsers of social media apps often block the camera; open the page in Safari or Chrome instead."
+      ],
+      [
+        "Is it safe to open links from QR codes?",
+        "Anyone can create a QR code, so a link is not necessarily safe. This app never opens links automatically and shows you the domain first. Do not open domains you do not recognise."
+      ]
+    ],
+    "engine_title": "About the fqr decoding engine",
+    "engine_body": "fqr is an open-source QR code decoder (C++17) designed to be robust against tiny size, blur and noise. In this app it is compiled to WebAssembly (SIMD) and runs in a separate thread of your browser. On a public benchmark of real photographs (BoofCV, 1232 labelled codes) the native build read 1160 codes. The measurement conditions and caveats are described in the benchmark document.",
+    "link_source": "Source code (GitHub)",
+    "link_bench": "Benchmark results",
+    "footer_note": "QR Code is a registered trademark of DENSO WAVE INCORPORATED.",
+    "noscript": "Please enable JavaScript to use this app.",
+    "c_name": "Name",
+    "c_org": "Organisation",
+    "c_tel": "Phone",
+    "c_email": "Email",
+    "c_url": "URL",
+    "e_summary": "Title",
+    "e_start": "Start",
+    "e_end": "End",
+    "e_location": "Location",
+    "m_to": "To",
+    "m_subject": "Subject",
+    "m_body": "Message",
+    "g_lat": "Latitude",
+    "g_lng": "Longitude",
+    "page_404": "Page not found"
+  },
+  "zh": {
+    "lang_name": "中文",
+    "html_lang": "zh-Hans",
+    "og_locale": "zh_CN",
+    "path": "zh/",
+    "title": "在线二维码扫描器 - 用摄像头扫码的免费网页应用 | fqr Scan",
+    "description": "在浏览器中直接使用的免费二维码扫描器。可通过摄像头或图片识别微小、模糊、光线不足的二维码。画面不会上传,并且可以作为 PWA 离线使用。",
+    "app_name": "fqr Scan - 二维码扫描器",
+    "short_name": "fqr Scan",
+    "h1": "用摄像头扫描二维码",
+    "lead": "无需安装。专为微小、模糊、光线不足的二维码打造的识别引擎 fqr,完全在浏览器内运行,画面不会离开你的设备。",
+    "skip": "跳到扫描器",
+    "nav_label": "网站设置",
+    "language": "语言",
+    "theme": "主题",
+    "theme_auto": "自动",
+    "theme_light": "浅色",
+    "theme_dark": "深色",
+    "install": "安装应用",
+    "scanner_label": "二维码扫描器",
+    "start_camera": "打开摄像头",
+    "stop_camera": "关闭摄像头",
+    "pick_image": "从图片识别",
+    "torch": "手电筒",
+    "flip": "切换摄像头",
+    "zoom": "变焦",
+    "history": "历史记录",
+    "settings": "设置",
+    "close": "关闭",
+    "frame_hint": "请将二维码对准取景框",
+    "drop_hint": "也可以把图片拖到这里,或直接粘贴",
+    "privacy_note": "画面和图片只在本机处理,不会发送到任何地方。",
+    "status_idle": "请打开摄像头,或选择一张图片。",
+    "status_loading": "正在准备识别引擎…",
+    "status_starting": "正在打开摄像头…",
+    "status_scanning": "正在扫描…",
+    "status_image": "正在分析图片…",
+    "status_found": "已识别二维码。",
+    "no_code_in_image": "未能从这张图片中识别出二维码。请裁剪图片让二维码更大,或换一张更明亮的图片。",
+    "err_permission": "未获得摄像头权限。请在浏览器地址栏或网站设置中允许使用摄像头,然后重试。",
+    "err_notfound": "没有找到摄像头。请使用“从图片识别”。",
+    "err_inuse": "无法使用摄像头。请确认没有其他应用正在占用摄像头。",
+    "err_insecure": "只有在 HTTPS 安全连接下才能使用摄像头。",
+    "err_unsupported": "此浏览器不支持网页调用摄像头。请用 Safari 或 Chrome 打开,或使用“从图片识别”。",
+    "err_engine": "识别引擎加载失败。请检查网络后刷新页面。",
+    "err_image": "无法打开这张图片。",
+    "err_generic": "出错了。",
+    "result_title": "扫描结果",
+    "kind_url": "网址",
+    "kind_text": "文本",
+    "kind_wifi": "Wi-Fi",
+    "kind_email": "电子邮件",
+    "kind_tel": "电话号码",
+    "kind_sms": "短信",
+    "kind_geo": "位置",
+    "kind_contact": "联系人",
+    "kind_event": "日程",
+    "wifi_ssid": "网络名称(SSID)",
+    "wifi_password": "密码",
+    "wifi_security": "加密方式",
+    "copy": "复制",
+    "copy_password": "复制密码",
+    "copied": "已复制",
+    "open_link": "打开链接",
+    "open_app": "用应用打开",
+    "share": "分享",
+    "scan_again": "继续扫描",
+    "link_caution": "打开前请确认目标域名:",
+    "blocked_scheme": "为了安全,不会打开这种类型的链接。请复制内容后自行核对。",
+    "details": "二维码详情",
+    "d_symbol": "类型",
+    "d_ec": "纠错等级",
+    "d_bytes": "字节数",
+    "d_frames": "使用帧数",
+    "d_time": "处理时间",
+    "history_title": "扫描历史",
+    "history_empty": "还没有历史记录。",
+    "history_clear": "删除全部历史记录",
+    "history_note": "历史记录只保存在本机的浏览器中。",
+    "settings_title": "设置",
+    "set_continuous": "连续扫描(不关闭结果,持续识别)",
+    "set_vibrate": "识别成功时振动提示",
+    "set_history": "保存扫描历史",
+    "update_available": "有新版本可用。",
+    "reload": "更新",
+    "offline_ready": "现在可以离线使用了。",
+    "features_title": "特点",
+    "features": [
+      [
+        "擅长识别微小和模糊的二维码",
+        "每个模块只有约 1 像素的极小二维码、失焦和抖动、噪点、低对比度、阴影、曲面以及大角度倾斜拍摄,都会尽力识别。"
+      ],
+      [
+        "画面不会离开设备",
+        "识别全部由浏览器内的 WebAssembly 完成,不会把图片或结果发送到服务器,也没有统计分析和广告。"
+      ],
+      [
+        "可离线使用的 PWA",
+        "打开过一次之后,没有网络也能使用。添加到主屏幕后,会以全屏应用的方式启动。"
+      ],
+      [
+        "手电筒、变焦、切换摄像头",
+        "光线不足时打开手电筒,距离较远时使用变焦。还会叠加多帧画面,识别单帧无法读出的二维码。"
+      ],
+      [
+        "也可以从图片识别",
+        "选择截图或照片、拖放图片,或从剪贴板粘贴,都可以识别。"
+      ],
+      [
+        "打开前先确认内容",
+        "网址会先显示目标域名再打开。Wi-Fi、联系人、电子邮件、电话号码等内容也会清晰展示。"
+      ]
+    ],
+    "how_title": "使用方法",
+    "how": [
+      [
+        "打开摄像头",
+        "点击“打开摄像头”,并在浏览器询问时允许使用摄像头。"
+      ],
+      [
+        "对准二维码",
+        "把二维码放在取景框内。光线不足时打开手电筒,距离较远时使用变焦。"
+      ],
+      [
+        "使用结果",
+        "确认识别出的内容,然后复制、打开链接或分享。"
+      ]
+    ],
+    "faq_title": "常见问题",
+    "faq": [
+      [
+        "是免费的吗?需要安装吗?",
+        "免费,无需安装,也无需注册,用浏览器打开即可使用。添加到主屏幕后,可以作为全屏应用使用。"
+      ],
+      [
+        "摄像头画面或识别结果会被发送出去吗?",
+        "不会。识别由设备上的 WebAssembly 完成。历史记录只保存在你的浏览器中,可以在设置中关闭,也可以随时删除。"
+      ],
+      [
+        "可以离线使用吗?",
+        "可以。打开过一次页面后,所需文件会保存在设备上,没有网络也能扫描。"
+      ],
+      [
+        "支持哪些码?",
+        "支持 QR 码(模型 2,版本 1 至 40)和 Micro QR 码(M1 至 M4),包括反色和镜像的二维码。不支持 EAN/UPC 等一维条形码和 rMQR 码。"
+      ],
+      [
+        "识别不出来怎么办?",
+        "请靠近一些,让二维码在画面中更大;光线不足时打开手电筒。如果无法对焦,可以稍微拉远再使用变焦。扫描屏幕上的二维码时,调高屏幕亮度会有帮助。"
+      ],
+      [
+        "摄像头打不开。",
+        "请在浏览器的网站设置中确认已允许使用摄像头。社交应用的内置浏览器常常无法使用摄像头,请改用 Safari 或 Chrome 打开。"
+      ],
+      [
+        "二维码里的链接安全吗?",
+        "任何人都可以生成二维码,所以链接不一定安全。本应用不会自动打开链接,并会先显示目标域名。请不要打开不认识的域名。"
+      ]
+    ],
+    "engine_title": "关于识别引擎 fqr",
+    "engine_body": "fqr 是一个开源的二维码解码器(C++17),目标是在微小、模糊和噪点条件下依然稳定识别。本应用把它编译为 WebAssembly(SIMD),在浏览器的独立线程中运行。在公开的实拍基准测试(BoofCV,共 1232 个标注二维码)中,原生版本识别出 1160 个。测试条件和注意事项见基准测试文档。",
+    "link_source": "源代码(GitHub)",
+    "link_bench": "基准测试结果",
+    "footer_note": "QR Code 是 DENSO WAVE INCORPORATED 的注册商标。",
+    "noscript": "请启用 JavaScript 以使用本应用。",
+    "c_name": "姓名",
+    "c_org": "公司/组织",
+    "c_tel": "电话",
+    "c_email": "电子邮件",
+    "c_url": "网址",
+    "e_summary": "标题",
+    "e_start": "开始",
+    "e_end": "结束",
+    "e_location": "地点",
+    "m_to": "收件人",
+    "m_subject": "主题",
+    "m_body": "正文",
+    "g_lat": "纬度",
+    "g_lng": "经度",
+    "page_404": "找不到页面"
+  },
+  "ko": {
+    "lang_name": "한국어",
+    "html_lang": "ko",
+    "og_locale": "ko_KR",
+    "path": "ko/",
+    "title": "QR 코드 스캐너 - 카메라로 바로 읽는 무료 웹 앱 | fqr Scan",
+    "description": "브라우저에서 바로 쓰는 무료 QR 코드 스캐너. 카메라나 이미지에서 작거나 흐릿하거나 어두운 QR 코드도 정확하게 읽습니다. 영상은 전송되지 않으며 오프라인에서도 동작하는 PWA입니다.",
+    "app_name": "fqr Scan - QR 코드 스캐너",
+    "short_name": "fqr Scan",
+    "h1": "카메라로 QR 코드 스캔",
+    "lead": "설치가 필요 없습니다. 작고 흐릿하고 어두운 코드에 강한 인식 엔진 fqr이 브라우저 안에서만 동작하며, 영상은 기기 밖으로 나가지 않습니다.",
+    "skip": "스캐너로 이동",
+    "nav_label": "사이트 설정",
+    "language": "언어",
+    "theme": "테마",
+    "theme_auto": "자동",
+    "theme_light": "라이트",
+    "theme_dark": "다크",
+    "install": "앱 설치",
+    "scanner_label": "QR 코드 스캐너",
+    "start_camera": "카메라 켜기",
+    "stop_camera": "카메라 끄기",
+    "pick_image": "이미지에서 읽기",
+    "torch": "플래시",
+    "flip": "카메라 전환",
+    "zoom": "줌",
+    "history": "기록",
+    "settings": "설정",
+    "close": "닫기",
+    "frame_hint": "QR 코드를 프레임 안에 맞춰 주세요",
+    "drop_hint": "이미지를 여기에 끌어다 놓거나 붙여 넣어도 됩니다",
+    "privacy_note": "영상과 이미지는 이 기기 안에서만 처리되며 어디로도 전송되지 않습니다.",
+    "status_idle": "카메라를 켜거나 이미지를 선택하세요.",
+    "status_loading": "인식 엔진을 준비하는 중…",
+    "status_starting": "카메라를 켜는 중…",
+    "status_scanning": "스캔 중…",
+    "status_image": "이미지를 분석하는 중…",
+    "status_found": "QR 코드를 읽었습니다.",
+    "no_code_in_image": "이 이미지에서 QR 코드를 읽지 못했습니다. 코드가 더 크게 보이도록 잘라 내거나 더 밝은 이미지로 시도해 보세요.",
+    "err_permission": "카메라 사용이 허용되지 않았습니다. 브라우저 주소 표시줄이나 사이트 설정에서 카메라를 허용한 뒤 다시 시도하세요.",
+    "err_notfound": "카메라를 찾을 수 없습니다. '이미지에서 읽기'를 이용하세요.",
+    "err_inuse": "카메라를 사용할 수 없습니다. 다른 앱이 카메라를 사용 중인지 확인하세요.",
+    "err_insecure": "카메라는 HTTPS 보안 연결에서만 사용할 수 있습니다.",
+    "err_unsupported": "이 브라우저는 웹 페이지의 카메라 사용을 지원하지 않습니다. Safari나 Chrome에서 열거나 '이미지에서 읽기'를 이용하세요.",
+    "err_engine": "인식 엔진을 불러오지 못했습니다. 네트워크 상태를 확인하고 새로 고침 하세요.",
+    "err_image": "이미지를 열 수 없습니다.",
+    "err_generic": "오류가 발생했습니다.",
+    "result_title": "스캔 결과",
+    "kind_url": "URL",
+    "kind_text": "텍스트",
+    "kind_wifi": "Wi-Fi",
+    "kind_email": "이메일",
+    "kind_tel": "전화번호",
+    "kind_sms": "문자 메시지",
+    "kind_geo": "위치",
+    "kind_contact": "연락처",
+    "kind_event": "일정",
+    "wifi_ssid": "네트워크 이름(SSID)",
+    "wifi_password": "비밀번호",
+    "wifi_security": "보안 방식",
+    "copy": "복사",
+    "copy_password": "비밀번호 복사",
+    "copied": "복사했습니다",
+    "open_link": "링크 열기",
+    "open_app": "앱에서 열기",
+    "share": "공유",
+    "scan_again": "계속 스캔",
+    "link_caution": "열기 전에 연결할 도메인을 확인하세요:",
+    "blocked_scheme": "안전을 위해 이런 종류의 링크는 열지 않습니다. 내용을 복사해서 확인하세요.",
+    "details": "코드 상세 정보",
+    "d_symbol": "종류",
+    "d_ec": "오류 정정",
+    "d_bytes": "바이트 수",
+    "d_frames": "사용한 프레임",
+    "d_time": "처리 시간",
+    "history_title": "스캔 기록",
+    "history_empty": "아직 기록이 없습니다.",
+    "history_clear": "기록 모두 삭제",
+    "history_note": "기록은 이 기기의 브라우저에만 저장됩니다.",
+    "settings_title": "설정",
+    "set_continuous": "연속 스캔(결과를 닫지 않고 계속 읽기)",
+    "set_vibrate": "코드를 읽으면 진동으로 알림",
+    "set_history": "스캔 기록 저장",
+    "update_available": "새 버전이 있습니다.",
+    "reload": "업데이트",
+    "offline_ready": "이제 오프라인에서도 사용할 수 있습니다.",
+    "features_title": "특징",
+    "features": [
+      [
+        "작고 흐릿한 코드에 강함",
+        "모듈 하나가 약 1픽셀인 아주 작은 코드, 초점 흐림과 손떨림, 노이즈, 낮은 대비, 그림자, 곡면, 비스듬한 각도까지 끈질기게 읽어 냅니다."
+      ],
+      [
+        "영상은 기기 밖으로 나가지 않음",
+        "인식은 모두 브라우저 안의 WebAssembly에서 이루어집니다. 이미지나 결과를 서버로 보내지 않으며, 분석 도구나 광고도 없습니다."
+      ],
+      [
+        "오프라인에서 동작하는 PWA",
+        "한 번 열어 두면 연결이 없는 곳에서도 사용할 수 있습니다. 홈 화면에 추가하면 전체 화면 앱으로 실행됩니다."
+      ],
+      [
+        "플래시·줌·카메라 전환",
+        "어두운 곳에서는 플래시를, 멀리 있는 코드에는 줌을 사용하세요. 여러 프레임을 합쳐 한 장으로는 읽을 수 없는 코드도 읽습니다."
+      ],
+      [
+        "이미지에서도 읽기",
+        "스크린샷이나 사진을 선택하거나, 끌어다 놓거나, 클립보드에서 붙여 넣어 읽을 수 있습니다."
+      ],
+      [
+        "열기 전에 내용 확인",
+        "URL은 연결할 도메인을 먼저 보여 준 뒤에 엽니다. Wi-Fi, 연락처, 이메일, 전화번호 등도 보기 쉽게 표시합니다."
+      ]
+    ],
+    "how_title": "사용 방법",
+    "how": [
+      [
+        "카메라 켜기",
+        "'카메라 켜기'를 누르고 브라우저가 물으면 카메라 사용을 허용합니다."
+      ],
+      [
+        "QR 코드 비추기",
+        "QR 코드를 프레임 안에 맞춥니다. 어두우면 플래시를, 멀면 줌을 사용하세요."
+      ],
+      [
+        "결과 사용하기",
+        "읽은 내용을 확인한 뒤 복사, 링크 열기, 공유 중에서 선택합니다."
+      ]
+    ],
+    "faq_title": "자주 묻는 질문",
+    "faq": [
+      [
+        "무료인가요? 설치가 필요한가요?",
+        "무료이며 설치나 회원 가입이 필요 없습니다. 브라우저에서 열기만 하면 됩니다. 홈 화면에 추가하면 전체 화면 앱으로 사용할 수 있습니다."
+      ],
+      [
+        "카메라 영상이나 읽은 내용이 전송되나요?",
+        "전송되지 않습니다. 인식은 기기 안의 WebAssembly에서 끝납니다. 기록은 사용 중인 브라우저에만 저장되며, 설정에서 끄거나 언제든지 삭제할 수 있습니다."
+      ],
+      [
+        "오프라인에서 사용할 수 있나요?",
+        "네. 페이지를 한 번 열면 필요한 파일이 기기에 저장되어 연결이 없어도 스캔할 수 있습니다."
+      ],
+      [
+        "어떤 코드를 지원하나요?",
+        "QR 코드(모델 2, 버전 1~40)와 마이크로 QR 코드(M1~M4)를 지원하며, 흑백 반전 코드와 좌우 반전 코드도 읽습니다. EAN/UPC 같은 1차원 바코드와 rMQR 코드는 지원하지 않습니다."
+      ],
+      [
+        "잘 읽히지 않을 때는 어떻게 하나요?",
+        "코드가 프레임 안에 크게 보이도록 가까이 가고, 어두운 곳에서는 플래시를 켜세요. 초점이 맞지 않으면 조금 떨어져서 줌을 사용하면 잘 읽힙니다. 화면에 표시된 코드는 화면 밝기를 높이면 도움이 됩니다."
+      ],
+      [
+        "카메라가 켜지지 않습니다.",
+        "브라우저의 사이트 설정에서 카메라가 허용되어 있는지 확인하세요. SNS 앱의 인앱 브라우저에서는 카메라를 쓸 수 없는 경우가 많습니다. 그럴 때는 Safari나 Chrome에서 열어 주세요."
+      ],
+      [
+        "QR 코드의 링크는 안전한가요?",
+        "QR 코드는 누구나 만들 수 있으므로 링크가 안전하다고 단정할 수 없습니다. 이 앱은 링크를 자동으로 열지 않고 연결할 도메인을 먼저 보여 줍니다. 모르는 도메인은 열지 마세요."
+      ]
+    ],
+    "engine_title": "인식 엔진 fqr 소개",
+    "engine_body": "fqr은 아주 작은 크기, 흐림, 노이즈에 강하도록 만든 오픈 소스 QR 코드 디코더(C++17)입니다. 이 앱에서는 WebAssembly(SIMD)로 컴파일하여 브라우저의 별도 스레드에서 실행합니다. 공개된 실제 사진 벤치마크(BoofCV, 라벨 1232개)에서 네이티브 버전은 1160개를 읽었습니다. 측정 조건과 유의 사항은 벤치마크 문서에 정리되어 있습니다.",
+    "link_source": "소스 코드(GitHub)",
+    "link_bench": "벤치마크 결과",
+    "footer_note": "QR 코드는 DENSO WAVE INCORPORATED의 등록 상표입니다.",
+    "noscript": "이 앱을 사용하려면 JavaScript를 켜 주세요.",
+    "c_name": "이름",
+    "c_org": "회사·조직",
+    "c_tel": "전화",
+    "c_email": "이메일",
+    "c_url": "URL",
+    "e_summary": "제목",
+    "e_start": "시작",
+    "e_end": "종료",
+    "e_location": "장소",
+    "m_to": "받는 사람",
+    "m_subject": "제목",
+    "m_body": "내용",
+    "g_lat": "위도",
+    "g_lng": "경도",
+    "page_404": "페이지를 찾을 수 없습니다"
+  },
+  "vi": {
+    "lang_name": "Tiếng Việt",
+    "html_lang": "vi",
+    "og_locale": "vi_VN",
+    "path": "vi/",
+    "title": "Quét mã QR trực tuyến bằng camera - Miễn phí | fqr Scan",
+    "description": "Trình quét mã QR miễn phí chạy ngay trong trình duyệt. Đọc được mã QR nhỏ, mờ hoặc thiếu sáng từ camera hay hình ảnh. Không tải gì lên máy chủ và dùng được ngoại tuyến như một PWA.",
+    "app_name": "fqr Scan - Quét mã QR",
+    "short_name": "fqr Scan",
+    "h1": "Quét mã QR bằng camera",
+    "lead": "Không cần cài đặt. fqr, bộ máy giải mã được thiết kế cho mã nhỏ, mờ và thiếu sáng, chạy hoàn toàn trong trình duyệt. Hình ảnh không bao giờ rời khỏi thiết bị của bạn.",
+    "skip": "Chuyển đến trình quét",
+    "nav_label": "Thiết lập trang",
+    "language": "Ngôn ngữ",
+    "theme": "Giao diện",
+    "theme_auto": "Tự động",
+    "theme_light": "Sáng",
+    "theme_dark": "Tối",
+    "install": "Cài đặt ứng dụng",
+    "scanner_label": "Trình quét mã QR",
+    "start_camera": "Bật camera",
+    "stop_camera": "Tắt camera",
+    "pick_image": "Quét từ hình ảnh",
+    "torch": "Đèn pin",
+    "flip": "Đổi camera",
+    "zoom": "Thu phóng",
+    "history": "Lịch sử",
+    "settings": "Cài đặt",
+    "close": "Đóng",
+    "frame_hint": "Đưa mã QR vào trong khung",
+    "drop_hint": "Bạn cũng có thể thả hoặc dán hình ảnh vào đây",
+    "privacy_note": "Video và hình ảnh chỉ được xử lý trên thiết bị này và không được gửi đi đâu.",
+    "status_idle": "Hãy bật camera hoặc chọn một hình ảnh.",
+    "status_loading": "Đang chuẩn bị bộ giải mã…",
+    "status_starting": "Đang bật camera…",
+    "status_scanning": "Đang quét…",
+    "status_image": "Đang phân tích hình ảnh…",
+    "status_found": "Đã đọc được mã QR.",
+    "no_code_in_image": "Không đọc được mã QR nào từ hình ảnh này. Hãy cắt ảnh để mã lớn hơn hoặc dùng ảnh sáng hơn.",
+    "err_permission": "Chưa được phép dùng camera. Hãy cho phép camera trên thanh địa chỉ hoặc trong cài đặt trang web của trình duyệt rồi thử lại.",
+    "err_notfound": "Không tìm thấy camera. Hãy dùng \"Quét từ hình ảnh\".",
+    "err_inuse": "Không dùng được camera. Hãy kiểm tra xem có ứng dụng khác đang dùng camera không.",
+    "err_insecure": "Camera chỉ dùng được qua kết nối bảo mật (HTTPS).",
+    "err_unsupported": "Trình duyệt này không cho trang web dùng camera. Hãy mở bằng Safari hoặc Chrome, hoặc dùng \"Quét từ hình ảnh\".",
+    "err_engine": "Không tải được bộ giải mã. Hãy kiểm tra kết nối và tải lại trang.",
+    "err_image": "Không mở được hình ảnh.",
+    "err_generic": "Đã xảy ra lỗi.",
+    "result_title": "Kết quả quét",
+    "kind_url": "URL",
+    "kind_text": "Văn bản",
+    "kind_wifi": "Wi-Fi",
+    "kind_email": "Email",
+    "kind_tel": "Số điện thoại",
+    "kind_sms": "Tin nhắn SMS",
+    "kind_geo": "Vị trí",
+    "kind_contact": "Liên hệ",
+    "kind_event": "Sự kiện",
+    "wifi_ssid": "Tên mạng (SSID)",
+    "wifi_password": "Mật khẩu",
+    "wifi_security": "Bảo mật",
+    "copy": "Sao chép",
+    "copy_password": "Sao chép mật khẩu",
+    "copied": "Đã sao chép",
+    "open_link": "Mở liên kết",
+    "open_app": "Mở bằng ứng dụng",
+    "share": "Chia sẻ",
+    "scan_again": "Quét tiếp",
+    "link_caution": "Hãy kiểm tra tên miền trước khi mở:",
+    "blocked_scheme": "Để bảo đảm an toàn, loại liên kết này không được mở. Hãy sao chép nội dung để kiểm tra.",
+    "details": "Chi tiết mã",
+    "d_symbol": "Loại mã",
+    "d_ec": "Mức sửa lỗi",
+    "d_bytes": "Số byte",
+    "d_frames": "Số khung hình đã dùng",
+    "d_time": "Thời gian xử lý",
+    "history_title": "Lịch sử quét",
+    "history_empty": "Chưa có lịch sử.",
+    "history_clear": "Xóa toàn bộ lịch sử",
+    "history_note": "Lịch sử chỉ được lưu trong trình duyệt trên thiết bị này.",
+    "settings_title": "Cài đặt",
+    "set_continuous": "Quét liên tục (tiếp tục đọc mà không đóng kết quả)",
+    "set_vibrate": "Rung khi đọc được mã",
+    "set_history": "Lưu lịch sử quét",
+    "update_available": "Đã có phiên bản mới.",
+    "reload": "Cập nhật",
+    "offline_ready": "Đã sẵn sàng dùng ngoại tuyến.",
+    "features_title": "Tính năng",
+    "features": [
+      [
+        "Đọc được mã nhỏ và mờ",
+        "Kiên trì với những mã khó: mã chỉ khoảng 1 pixel mỗi mô-đun, mất nét và rung tay, nhiễu, độ tương phản thấp, bóng đổ, bề mặt cong và góc chụp nghiêng."
+      ],
+      [
+        "Hình ảnh không rời khỏi thiết bị",
+        "Việc giải mã diễn ra bằng WebAssembly ngay trong trình duyệt. Không có hình ảnh hay kết quả nào được gửi lên máy chủ, không có công cụ theo dõi hay quảng cáo."
+      ],
+      [
+        "PWA hoạt động ngoại tuyến",
+        "Sau lần mở đầu tiên, ứng dụng dùng được cả khi không có mạng. Thêm vào màn hình chính để mở như một ứng dụng toàn màn hình."
+      ],
+      [
+        "Đèn pin, thu phóng, đổi camera",
+        "Bật đèn pin khi trời tối và phóng to với mã ở xa. Nhiều khung hình được kết hợp để đọc những mã mà một khung hình không đọc được."
+      ],
+      [
+        "Quét cả từ hình ảnh",
+        "Chọn ảnh chụp màn hình hoặc ảnh, kéo thả, hoặc dán từ bộ nhớ tạm."
+      ],
+      [
+        "Xem trước khi mở",
+        "Liên kết được hiển thị kèm tên miền trước khi mở. Wi-Fi, liên hệ, email và số điện thoại được trình bày dễ đọc."
+      ]
+    ],
+    "how_title": "Cách sử dụng",
+    "how": [
+      [
+        "Bật camera",
+        "Nhấn \"Bật camera\" và cho phép dùng camera khi trình duyệt hỏi."
+      ],
+      [
+        "Hướng vào mã QR",
+        "Đưa mã vào trong khung. Dùng đèn pin khi trời tối và thu phóng khi mã ở xa."
+      ],
+      [
+        "Dùng kết quả",
+        "Kiểm tra nội dung đã đọc, rồi sao chép, mở liên kết hoặc chia sẻ."
+      ]
+    ],
+    "faq_title": "Câu hỏi thường gặp",
+    "faq": [
+      [
+        "Có miễn phí không? Có cần cài đặt không?",
+        "Miễn phí, không cần cài đặt và không cần đăng ký. Chỉ cần mở trang bằng trình duyệt. Nếu thêm vào màn hình chính, bạn có thể dùng như một ứng dụng toàn màn hình."
+      ],
+      [
+        "Hình ảnh từ camera hoặc kết quả có bị gửi đi không?",
+        "Không. Việc giải mã được thực hiện bằng WebAssembly trên thiết bị của bạn. Lịch sử chỉ được lưu trong trình duyệt; bạn có thể tắt trong phần cài đặt hoặc xóa bất cứ lúc nào."
+      ],
+      [
+        "Có dùng được ngoại tuyến không?",
+        "Có. Sau khi mở trang một lần, các tệp cần thiết được lưu trên thiết bị và bạn có thể quét mà không cần kết nối."
+      ],
+      [
+        "Hỗ trợ những loại mã nào?",
+        "Mã QR (Model 2, phiên bản 1 đến 40) và mã Micro QR (M1 đến M4), kể cả mã đảo màu và mã bị lật gương. Không hỗ trợ mã vạch một chiều như EAN/UPC và mã rMQR."
+      ],
+      [
+        "Làm gì khi không quét được?",
+        "Hãy đưa máy lại gần để mã chiếm phần lớn khung hình và bật đèn pin khi trời tối. Nếu camera không lấy được nét, hãy lùi ra một chút rồi phóng to. Với mã trên màn hình, hãy tăng độ sáng màn hình."
+      ],
+      [
+        "Camera không bật được.",
+        "Hãy kiểm tra xem trang này đã được phép dùng camera trong cài đặt trình duyệt chưa. Trình duyệt tích hợp trong các ứng dụng mạng xã hội thường chặn camera; hãy mở trang bằng Safari hoặc Chrome."
+      ],
+      [
+        "Mở liên kết từ mã QR có an toàn không?",
+        "Ai cũng có thể tạo mã QR nên liên kết chưa chắc đã an toàn. Ứng dụng này không bao giờ tự mở liên kết và luôn hiển thị tên miền trước. Đừng mở những tên miền bạn không nhận ra."
+      ]
+    ],
+    "engine_title": "Về bộ máy giải mã fqr",
+    "engine_body": "fqr là bộ giải mã QR mã nguồn mở (C++17) được thiết kế để hoạt động tốt với mã nhỏ, mờ và nhiễu. Trong ứng dụng này, fqr được biên dịch sang WebAssembly (SIMD) và chạy trong một luồng riêng của trình duyệt. Trên một bộ kiểm thử công khai gồm ảnh chụp thực tế (BoofCV, 1232 mã được gắn nhãn), bản gốc đã đọc được 1160 mã. Điều kiện đo và các lưu ý được trình bày trong tài liệu kiểm thử.",
+    "link_source": "Mã nguồn (GitHub)",
+    "link_bench": "Kết quả kiểm thử",
+    "footer_note": "QR Code là nhãn hiệu đã đăng ký của DENSO WAVE INCORPORATED.",
+    "noscript": "Hãy bật JavaScript để dùng ứng dụng này.",
+    "c_name": "Tên",
+    "c_org": "Tổ chức",
+    "c_tel": "Điện thoại",
+    "c_email": "Email",
+    "c_url": "URL",
+    "e_summary": "Tiêu đề",
+    "e_start": "Bắt đầu",
+    "e_end": "Kết thúc",
+    "e_location": "Địa điểm",
+    "m_to": "Người nhận",
+    "m_subject": "Tiêu đề",
+    "m_body": "Nội dung",
+    "g_lat": "Vĩ độ",
+    "g_lng": "Kinh độ",
+    "page_404": "Không tìm thấy trang"
+  }
+}

@@ -1,0 +1,65 @@
+# fqr Scan: full description
+
+fqr Scan ({{site}}) is a web app that scans QR codes with the camera of a phone, tablet or computer, or from an image. It is a static site: all processing happens in the browser.
+
+## What it does
+
+1. The person presses "Start camera" and allows camera access. The video is shown full screen on phones.
+2. Frames of the video are scaled to at most 1024 pixels on the long side and handed to a Web Worker.
+3. The worker runs fqr, a QR code decoder written in C++17 and compiled to WebAssembly (a SIMD build, with a fallback for browsers without WebAssembly SIMD). Frames go through fqr's multi-frame scanner, which combines successive frames when a single frame cannot be read; every eighth frame without a result gets the full, slower search.
+4. When a code is read, its outline is drawn on the video and a sheet shows the content, its type (link, text, Wi-Fi, contact, email, phone number, SMS, location, calendar event) and buttons to copy, share or open it.
+5. Images can also be chosen from files, dropped onto the scanner or pasted from the clipboard; all codes found in an image are listed.
+
+## Supported codes
+
+- QR Code Model 2, versions 1 to 40, all error correction levels.
+- Micro QR Code M1 to M4.
+- Light-on-dark (inverted) and mirrored symbols.
+- Text encodings: UTF-8, Shift-JIS (Kanji mode), ISO 8859 and other encodings announced by ECI.
+- Not supported: one-dimensional barcodes (EAN/UPC, Code 39, Code 128), rMQR, Data Matrix, Aztec Code, PDF417.
+
+## Privacy and safety
+
+- No image, video frame or scan result leaves the device. The site has no backend, no analytics, no advertising and no third-party scripts. Its Content-Security-Policy only allows connections to its own origin.
+- Scan history (up to 50 entries) is stored in the browser's localStorage. It can be switched off in the settings and deleted at any time.
+- The camera is released when the page goes to the background.
+- A QR code can contain any link. The app never opens links by itself. For http and https links it shows the destination domain before the person opens it; internationalised domain names are shown in their ASCII (punycode) form so that look-alike characters are visible. Links with other schemes, such as javascript:, data: or app deep links, are shown as text and cannot be opened from the app.
+
+## Offline use and installation
+
+- A service worker caches the app shell and the decoder, so the scanner works without a network connection after the first visit.
+- The web app manifest requests full-screen display. On Android and desktop Chrome/Edge the app offers an "Install app" button; on iOS it can be added to the home screen from the share menu.
+
+## Languages
+
+Japanese ({{site}}), English ({{site}}en/), Simplified Chinese ({{site}}zh/), Korean ({{site}}ko/) and Vietnamese ({{site}}vi/). The language is chosen from a menu in the header.
+
+## The fqr decoder
+
+fqr is an open-source, dependency-free QR code decoder ({{repo}}). It was built to read symbols that are tiny (about one pixel per module), out of focus or motion-blurred, noisy, low in contrast, crossed by shadows, on curved surfaces or seen at steep angles, and to avoid returning wrong content.
+
+Measurements published in the repository (native build, default settings; see docs/BENCHMARK.md for the conditions and caveats):
+
+- BoofCV benchmark of real photographs: 1160 of 1232 labelled symbols read (zxing-cpp with denoising: 1005; OpenCV QRCodeDetectorAruco: 726). The decoder was tuned with these photographs in view, so the margin on unseen photographs is expected to be smaller.
+- Synthetic images never used during development: 99% at 1.0 pixel per module, 100% at Gaussian blur of 0.67 module widths, 96% for 40 grey levels crossed by a hard shadow.
+- No wrong payload was returned in any measurement with known ground truth (3,800 synthetic cases, two suites of 2,005 images, 450 multi-frame cases).
+
+The web app runs the decoder at a lower effort level than these measurements for live video (to keep the frame rate up) and at full effort for still images. Its limits: a frame without any code takes tens of milliseconds to search, and very strong defocus (blur radius above about 1.3 module widths) cannot be read.
+
+## Frequently asked questions
+
+**Is it free? Do I need to install anything?** It is free, with no installation and no sign-up.
+
+**Are camera images or results sent anywhere?** No. Decoding is done by WebAssembly on the device.
+
+**Does it work offline?** Yes, after the page has been opened once.
+
+**Which codes are supported?** QR Code (Model 2, versions 1-40) and Micro QR Code (M1-M4). Not 1D barcodes or rMQR.
+
+**What if a code will not scan?** Move closer so the code fills more of the frame, switch on the torch in the dark, or move back and zoom in if the camera cannot focus. For codes on a screen, raise the screen brightness.
+
+**The camera does not start.** Allow the camera for the site in the browser settings. In-app browsers of social media apps often block the camera; open the page in Safari or Chrome.
+
+**Is it safe to open links from QR codes?** Not necessarily: anyone can create a QR code. Check the domain that the app shows before opening a link.
+
+"QR Code" is a registered trademark of DENSO WAVE INCORPORATED.

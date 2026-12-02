@@ -1,0 +1,640 @@
+// fqr Scan: page logic. The camera stream is shown in a <video>; frames are
+// handed to a worker that runs the fqr decoder (WebAssembly). Decoded text is
+// only ever written with textContent, and links are opened by the person, never
+// by the app.
+import { classify } from "./payload.js";
+
+const $ = (id) => document.getElementById(id);
+const T = JSON.parse($("i18n").textContent);
+const BASE = new URL("../", import.meta.url).href;      // site root
+const SCAN_LONG_SIDE = 1024;                             // camera frames are scanned at this size
+const STILL_MAX_PIXELS = 4e6;
+const HISTORY_MAX = 50, TEXT_MAX = 4000;
+
+const el = {
+  body: document.body, stage: $("stage"), video: $("video"), overlay: $("overlay"), reticle: $("reticle"),
+  placeholder: $("placeholder"), hint: $("hint"), hud: $("hud"), status: $("status"), file: $("file"),
+  start: $("btn-start"), stop: $("btn-stop"), image: $("btn-image"), image2: $("btn-image2"),
+  torch: $("btn-torch"), flip: $("btn-flip"), zoomWrap: $("zoom-wrap"), zoom: $("zoom"), zoomOut: $("zoom-out"),
+  history: $("btn-history"), settings: $("btn-settings"), install: $("btn-install"),
+  lang: $("lang"), theme: $("theme"), toast: $("toast"), toastText: $("toast-text"), toastAction: $("toast-action"),
+  dlgResult: $("dlg-result"), dlgHistory: $("dlg-history"), dlgSettings: $("dlg-settings"),
+  resKind: $("res-kind"), resFields: $("res-fields"), resText: $("res-text"), resCaution: $("res-caution"),
+  resHost: $("res-host"), resBlocked: $("res-blocked"), resCopy: $("res-copy"), resCopyPass: $("res-copy-pass"),
+  resOpen: $("res-open"), resShare: $("res-share"), resMeta: $("res-meta"), resPager: $("res-pager"),
+  resPrev: $("res-prev"), resNext: $("res-next"), resCount: $("res-count"),
+  hisList: $("his-list"), hisEmpty: $("his-empty"), hisClear: $("his-clear"),
+  setContinuous: $("set-continuous"), setVibrate: $("set-vibrate"), setHistory: $("set-history"),
+};
+
+// ---------------------------------------------------------------- storage
+const store = {
+  get(key, fallback) {
+    try {
+      const v = localStorage.getItem(key);
+      return v === null ? fallback : JSON.parse(v);
+    } catch (e) {
+      return fallback;
+    }
+  },
+  set(key, value) {
+    try { localStorage.setItem(key, JSON.stringify(value)); } catch (e) { /* private mode, quota */ }
+  },
+};
+const settings = Object.assign({ continuous: false, vibrate: true, history: true }, store.get("fqr.settings", {}));
+let history = store.get("fqr.history", []);
+if (!Array.isArray(history)) history = [];
+
+// ---------------------------------------------------------------- small UI helpers
+function setStatus(key, tone) {
+  el.status.textContent = T[key] || key;
+  if (tone) el.status.dataset.tone = tone; else delete el.status.dataset.tone;
+}
+
+let toastTimer = 0;
+function toast(text, action) {
+  clearTimeout(toastTimer);
+  el.toastText.textContent = text;
+  el.toastAction.hidden = !action;
+  if (action) {
+    el.toastAction.textContent = action.label;
+    el.toastAction.onclick = () => { el.toast.hidden = true; action.run(); };
+  }
+  el.toast.hidden = false;
+  if (!action) toastTimer = setTimeout(() => { el.toast.hidden = true; }, 2600);
+}
+
+function openDialog(d) {
+  if (d.open) return;
+  if (typeof d.showModal === "function") d.showModal(); else d.setAttribute("open", "");
+}
+function closeDialog(d) {
+  if (!d.open) return;
+  if (typeof d.close === "function") d.close(); else { d.removeAttribute("open"); d.dispatchEvent(new Event("close")); }
+}
+for (const d of [el.dlgResult, el.dlgHistory, el.dlgSettings]) {
+  d.addEventListener("click", (e) => {
+    if (e.target === d || e.target.closest("[data-close]")) closeDialog(d);   // backdrop or a close button
+  });
+}
+
+// ---------------------------------------------------------------- theme and language
+const THEME_COLOR = { light: "#f5f7fa", dark: "#0b0f15" };
+function applyTheme(mode) {
+  const root = document.documentElement;
+  if (mode === "light" || mode === "dark") root.dataset.theme = mode; else delete root.dataset.theme;
+  document.querySelectorAll('meta[name="theme-color"]').forEach((m) => {
+    const own = m.media.includes("dark") ? "dark" : "light";
+    m.content = THEME_COLOR[mode === "light" || mode === "dark" ? mode : own];
+  });
+}
+{
+  const saved = store.get("fqr.theme", "auto");
+  el.theme.value = ["auto", "light", "dark"].includes(saved) ? saved : "auto";
+  applyTheme(el.theme.value);
+  el.theme.addEventListener("change", () => { store.set("fqr.theme", el.theme.value); applyTheme(el.theme.value); });
+  el.lang.value = T._lang;
+  el.lang.addEventListener("change", () => {
+    const path = T._paths[el.lang.value];
+    if (path === undefined) return;
+    store.set("fqr.lang", el.lang.value);
+    location.href = BASE + path;
+  });
+}
+
+// ---------------------------------------------------------------- decoding worker
+let worker = null, ready = null, workerCaps = { offscreen: false };
+const jobs = new Map();
+let jobSeq = 0;
+
+function dropWorker(reason) {
+  if (worker) worker.terminate();
+  worker = null; ready = null;
+  for (const j of jobs.values()) j.reject(new Error(reason));
+  jobs.clear();
+}
+
+function ensureWorker() {
+  if (ready) return ready;
+  ready = new Promise((resolve, reject) => {
+    let w;
+    try { w = new Worker(BASE + "js/worker.js"); } catch (e) { reject(e); return; }
+    worker = w;
+    w.onmessage = (ev) => {
+      const m = ev.data || {};
+      if (m.type === "ready") { workerCaps = m; resolve(m); return; }
+      if (m.type === "fatal") {
+        // the WebAssembly instance is gone (out of memory, trap): start afresh on the next job
+        const pending = !jobs.size;
+        dropWorker(m.message || "worker");
+        if (pending) reject(new Error(m.message || "worker"));
+        return;
+      }
+      const j = jobs.get(m.id);
+      if (j) { jobs.delete(m.id); j.resolve(m); }
+    };
+    w.onerror = (e) => { e.preventDefault(); dropWorker("worker error"); reject(new Error("worker error")); };
+    w.postMessage({ type: "init" });
+  });
+  ready.catch(() => { ready = null; });
+  return ready;
+}
+
+async function scanJob(msg, transfer) {
+  await ensureWorker();
+  return new Promise((resolve, reject) => {
+    const id = ++jobSeq;
+    jobs.set(id, { resolve, reject });
+    worker.postMessage(Object.assign({ id }, msg), transfer || []);
+  });
+}
+
+// ---------------------------------------------------------------- camera
+const cam = { stream: null, track: null, facing: "environment", scanning: false, paused: false, busy: false,
+  wanted: false, bitmapOk: true, misses: 0, lastText: "", lastAt: 0, wake: null, zoomBusy: false, zoomNext: null,
+  session: 0 };
+let grabCanvas = null, grabCtx = null, overlayTimer = 0;
+
+function cameraError(err) {
+  const n = err && err.name;
+  if (n === "NotAllowedError" || n === "SecurityError") return "err_permission";
+  if (n === "NotFoundError" || n === "OverconstrainedError" || n === "DevicesNotFoundError") return "err_notfound";
+  if (n === "NotReadableError" || n === "AbortError" || n === "TrackStartError") return "err_inuse";
+  if (n === "NotSupportedError" || n === "TypeError") return "err_unsupported";
+  return "err_generic";
+}
+
+async function startCamera() {
+  if (cam.scanning || cam.starting) return;
+  if (!window.isSecureContext) { setStatus("err_insecure", "error"); return; }
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) { setStatus("err_unsupported", "error"); return; }
+  cam.starting = true;
+  cam.wanted = true;
+  const session = ++cam.session;
+  setStatus("status_starting");
+  el.start.disabled = true;
+  ensureWorker().catch(() => {});          // load the decoder while the permission prompt is open
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({
+      audio: false,
+      video: { facingMode: { ideal: cam.facing }, width: { ideal: 1920 }, height: { ideal: 1080 } },
+    });
+    if (session !== cam.session || !cam.wanted) { stream.getTracks().forEach((t) => t.stop()); return; }
+    cam.stream = stream;
+    cam.track = stream.getVideoTracks()[0];
+    cam.track.addEventListener("ended", () => { if (cam.stream === stream) stopCamera(); });
+    el.video.srcObject = stream;
+    await el.video.play();
+    cam.scanning = true; cam.paused = false; cam.misses = 0;
+    el.body.classList.add("scanning");
+    el.placeholder.hidden = true; el.hud.hidden = false; el.reticle.hidden = false; el.hint.hidden = false;
+    setupControls();
+    requestWake();
+    await ensureWorker();
+    setStatus("status_scanning");
+    loop();
+  } catch (err) {
+    releaseStream();
+    cam.wanted = false;
+    setStatus(err && err.message === "worker error" ? "err_engine" : (err && err.name ? cameraError(err) : "err_engine"), "error");
+  } finally {
+    cam.starting = false;
+    el.start.disabled = false;
+  }
+}
+
+function releaseStream() {
+  if (cam.stream) cam.stream.getTracks().forEach((t) => t.stop());
+  cam.stream = null; cam.track = null;
+  el.video.srcObject = null;
+  cam.scanning = false;
+  el.body.classList.remove("scanning");
+  el.placeholder.hidden = false; el.hud.hidden = true; el.reticle.hidden = true; el.hint.hidden = true;
+  el.torch.hidden = true; el.torch.setAttribute("aria-pressed", "false"); el.zoomWrap.hidden = true;
+  clearOverlay();
+  if (cam.wake) { cam.wake.release().catch(() => {}); cam.wake = null; }
+}
+
+function stopCamera(keepWanted) {
+  cam.session++;
+  if (!keepWanted) cam.wanted = false;
+  releaseStream();
+  if (worker) worker.postMessage({ type: "reset" });
+  if (!keepWanted) setStatus("status_idle");
+}
+
+async function requestWake() {
+  try {
+    if ("wakeLock" in navigator && !cam.wake) cam.wake = await navigator.wakeLock.request("screen");
+  } catch (e) { /* not allowed: the screen may dim, nothing else */ }
+}
+
+async function setupControls() {
+  const track = cam.track;
+  let caps = {};
+  try { caps = typeof track.getCapabilities === "function" ? track.getCapabilities() : {}; } catch (e) { caps = {}; }
+  el.torch.hidden = !caps.torch;
+  if (caps.zoom && caps.zoom.max > caps.zoom.min) {
+    const cur = (track.getSettings && track.getSettings().zoom) || caps.zoom.min;
+    el.zoom.min = String(caps.zoom.min);
+    el.zoom.max = String(Math.min(caps.zoom.max, 10));
+    el.zoom.step = String(caps.zoom.step || 0.1);
+    el.zoom.value = String(cur);
+    el.zoomOut.textContent = Number(cur).toFixed(1) + "×";
+    el.zoomWrap.hidden = false;
+  } else {
+    el.zoomWrap.hidden = true;
+  }
+  try {
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    el.flip.hidden = devices.filter((d) => d.kind === "videoinput").length < 2;
+  } catch (e) {
+    el.flip.hidden = true;
+  }
+}
+
+async function applyZoom() {
+  if (cam.zoomBusy) return;
+  cam.zoomBusy = true;
+  while (cam.zoomNext !== null && cam.track) {
+    const z = cam.zoomNext;
+    cam.zoomNext = null;
+    try { await cam.track.applyConstraints({ advanced: [{ zoom: z }] }); } catch (e) { break; }
+  }
+  cam.zoomBusy = false;
+}
+
+function loop() {
+  if (!cam.scanning) return;
+  const next = () => { tick().finally(loop); };
+  if (typeof el.video.requestVideoFrameCallback === "function") el.video.requestVideoFrameCallback(next);
+  else requestAnimationFrame(next);
+}
+
+async function tick() {
+  const v = el.video;
+  if (!cam.scanning || cam.paused || cam.busy || document.hidden || v.readyState < 2 || !v.videoWidth) return;
+  cam.busy = true;
+  const session = cam.session;
+  try {
+    const s = Math.min(1, SCAN_LONG_SIDE / Math.max(v.videoWidth, v.videoHeight));
+    const w = Math.max(21, Math.round(v.videoWidth * s)), h = Math.max(21, Math.round(v.videoHeight * s));
+    let msg = null, transfer = null;
+    if (workerCaps.offscreen && cam.bitmapOk && typeof createImageBitmap === "function") {
+      try {
+        const bmp = await createImageBitmap(v, { resizeWidth: w, resizeHeight: h, resizeQuality: "low" });
+        msg = { bitmap: bmp }; transfer = [bmp];
+      } catch (e) {
+        cam.bitmapOk = false;
+      }
+    }
+    if (!msg) {
+      if (!grabCanvas) {
+        grabCanvas = document.createElement("canvas");
+        grabCtx = grabCanvas.getContext("2d", { willReadFrequently: true, alpha: false });
+      }
+      if (grabCanvas.width !== w || grabCanvas.height !== h) { grabCanvas.width = w; grabCanvas.height = h; }
+      grabCtx.drawImage(v, 0, 0, w, h);
+      const d = grabCtx.getImageData(0, 0, w, h);
+      msg = { rgba: d.data.buffer, w, h }; transfer = [d.data.buffer];
+    }
+    msg.type = "frame";
+    msg.deep = cam.misses % 8 === 7;
+    const res = await scanJob(msg, transfer);
+    if (session !== cam.session || !cam.scanning) return;
+    if (res.error === "size") cam.bitmapOk = false;          // the browser ignored the resize: use the canvas path
+    if (res.results.length) onCameraResult(res); else cam.misses++;
+  } catch (err) {
+    if (session === cam.session && cam.scanning) {
+      // the worker died: the next frame starts a new one; give up after repeated failures
+      cam.failures = (cam.failures || 0) + 1;
+      if (cam.failures > 3) { stopCamera(); setStatus("err_engine", "error"); }
+    }
+  } finally {
+    cam.busy = false;
+  }
+}
+
+function onCameraResult(res) {
+  cam.failures = 0;
+  cam.misses = 0;
+  const r = res.results[0];
+  drawOutline(r.corners, res.w, res.h);
+  const now = Date.now();
+  if (settings.continuous) {
+    if (r.text === cam.lastText && now - cam.lastAt < 3000) { cam.lastAt = now; return; }
+    cam.lastText = r.text; cam.lastAt = now;
+    notify();
+    remember(r.text);
+    toast(r.text.length > 80 ? r.text.slice(0, 80) + "…" : r.text);
+    return;
+  }
+  // the code that was just shown stays in view for a moment after its sheet is closed
+  if (r.text === cam.lastText && now - cam.lastAt < 3000) return;
+  cam.paused = true;
+  cam.lastText = r.text;
+  notify();
+  remember(r.text);
+  showResults(res.results.slice(0, 1), res.ms);
+}
+
+function notify() {
+  setStatus("status_found", "ok");
+  if (settings.vibrate && navigator.vibrate) { try { navigator.vibrate(40); } catch (e) { /* ignored */ } }
+}
+
+function clearOverlay() {
+  clearTimeout(overlayTimer);
+  const c = el.overlay, g = c.getContext("2d");
+  g.clearRect(0, 0, c.width, c.height);
+}
+
+// outline of the symbol on top of the video (the video is shown with object-fit: cover)
+function drawOutline(corners, w, h) {
+  const c = el.overlay, cw = c.clientWidth, ch = c.clientHeight, dpr = Math.min(window.devicePixelRatio || 1, 3);
+  if (!cw || !ch) return;
+  if (c.width !== Math.round(cw * dpr) || c.height !== Math.round(ch * dpr)) { c.width = Math.round(cw * dpr); c.height = Math.round(ch * dpr); }
+  const g = c.getContext("2d");
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.clearRect(0, 0, cw, ch);
+  const s = Math.max(cw / w, ch / h), ox = (cw - w * s) / 2, oy = (ch - h * s) / 2;
+  g.beginPath();
+  for (let i = 0; i < 4; i++) {
+    const x = ox + corners[2 * i] * s, y = oy + corners[2 * i + 1] * s;
+    if (i) g.lineTo(x, y); else g.moveTo(x, y);
+  }
+  g.closePath();
+  g.lineWidth = 4; g.lineJoin = "round";
+  g.strokeStyle = "#3ddc84"; g.fillStyle = "rgba(61, 220, 132, .18)";
+  g.fill(); g.stroke();
+  clearTimeout(overlayTimer);
+  overlayTimer = setTimeout(clearOverlay, 900);
+}
+
+// ---------------------------------------------------------------- still images
+async function scanImage(blob) {
+  if (!blob || (blob.type && !blob.type.startsWith("image/")) || blob.size > 60e6) { setStatus("err_image", "error"); return; }
+  setStatus("status_image");
+  let source = null, url = "";
+  try {
+    try {
+      source = await createImageBitmap(blob);
+    } catch (e) {
+      url = URL.createObjectURL(blob);
+      source = await new Promise((resolve, reject) => {
+        const im = new Image();
+        im.onload = () => resolve(im); im.onerror = reject; im.src = url;
+      });
+    }
+    const sw = source.width || source.naturalWidth, sh = source.height || source.naturalHeight;
+    if (!sw || !sh) throw new Error("empty image");
+    const s = Math.min(1, Math.sqrt(STILL_MAX_PIXELS / (sw * sh)));
+    const w = Math.max(1, Math.round(sw * s)), h = Math.max(1, Math.round(sh * s));
+    const c = document.createElement("canvas");
+    c.width = w; c.height = h;
+    const g = c.getContext("2d", { willReadFrequently: true });
+    g.fillStyle = "#fff"; g.fillRect(0, 0, w, h);            // transparent images: a white background
+    g.drawImage(source, 0, 0, w, h);
+    const d = g.getImageData(0, 0, w, h);
+    let res;
+    try {
+      res = await scanJob({ type: "image", rgba: d.data.buffer, w, h }, [d.data.buffer]);
+    } catch (e) {
+      setStatus("err_engine", "error");
+      return;
+    }
+    if (!res.results.length) { setStatus("no_code_in_image", "error"); return; }
+    notify();
+    for (const r of res.results) remember(r.text);
+    cam.paused = true;
+    showResults(res.results, res.ms);
+  } catch (err) {
+    setStatus("err_image", "error");
+  } finally {
+    if (source && typeof source.close === "function") source.close();
+    if (url) URL.revokeObjectURL(url);
+  }
+}
+
+// ---------------------------------------------------------------- result sheet
+const shown = { list: [], index: 0, ms: 0 };
+
+function addRow(dl, label, value) {
+  const dt = document.createElement("dt"), dd = document.createElement("dd");
+  dt.textContent = label; dd.textContent = value;
+  dl.append(dt, dd);
+}
+
+function renderResult() {
+  const r = shown.list[shown.index];
+  const c = classify(r.text);
+  el.resKind.textContent = T["kind_" + c.kind] || "";
+  el.resFields.replaceChildren();
+  for (const [key, value] of c.fields) addRow(el.resFields, T[key] || key, value);
+  el.resFields.hidden = !c.fields.length;
+  el.resText.textContent = r.text;
+  el.resCaution.hidden = c.kind !== "url";
+  el.resHost.textContent = c.host;
+  el.resBlocked.hidden = !c.blocked;
+  if (c.href) {
+    el.resOpen.href = c.href;
+    el.resOpen.textContent = c.kind === "url" ? T.open_link : T.open_app;
+    el.resOpen.hidden = false;
+  } else {
+    el.resOpen.removeAttribute("href");
+    el.resOpen.hidden = true;
+  }
+  el.resCopyPass.hidden = !c.secret;
+  el.resCopyPass.onclick = () => copyText(c.secret);
+  el.resShare.hidden = typeof navigator.share !== "function";
+  el.resPager.hidden = shown.list.length < 2;
+  el.resCount.textContent = (shown.index + 1) + " / " + shown.list.length;
+  el.resMeta.replaceChildren();
+  if (r.version) {
+    const flags = [r.inverted ? "inverted" : "", r.mirrored ? "mirrored" : "", r.gs1 ? "GS1" : ""].filter(Boolean).join(", ");
+    addRow(el.resMeta, T.d_symbol, (r.micro ? "Micro QR M" + r.version : "QR " + r.version + " (" + (17 + 4 * r.version) + "×" + (17 + 4 * r.version) + ")") + (flags ? " · " + flags : ""));
+    if (r.ec && r.ec !== "-") addRow(el.resMeta, T.d_ec, r.ec);
+    if (r.bytes) addRow(el.resMeta, T.d_bytes, String(r.bytes.length));
+    if (r.frames > 1) addRow(el.resMeta, T.d_frames, String(r.frames));
+    if (shown.ms) addRow(el.resMeta, T.d_time, shown.ms.toFixed(1) + " ms");
+  }
+  el.resMeta.parentElement.hidden = !r.version;
+}
+
+function showResults(list, ms) {
+  shown.list = list; shown.index = 0; shown.ms = ms || 0;
+  renderResult();
+  openDialog(el.dlgResult);
+  el.resCopy.focus();
+}
+
+async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    toast(T.copied);
+  } catch (e) {
+    // no clipboard permission: select the text so that it can be copied by hand
+    const range = document.createRange();
+    range.selectNodeContents(el.resText);
+    const sel = getSelection();
+    sel.removeAllRanges(); sel.addRange(range);
+  }
+}
+
+el.resCopy.addEventListener("click", () => copyText(shown.list[shown.index].text));
+el.resShare.addEventListener("click", () => {
+  navigator.share({ text: shown.list[shown.index].text }).catch(() => {});
+});
+el.resPrev.addEventListener("click", () => { shown.index = (shown.index + shown.list.length - 1) % shown.list.length; renderResult(); });
+el.resNext.addEventListener("click", () => { shown.index = (shown.index + 1) % shown.list.length; renderResult(); });
+el.dlgResult.addEventListener("close", () => {
+  cam.paused = false; cam.misses = 0; cam.lastAt = Date.now();
+  if (worker) worker.postMessage({ type: "reset" });
+  if (cam.scanning) setStatus("status_scanning"); else if (!el.status.dataset.tone || el.status.dataset.tone === "ok") setStatus("status_idle");
+});
+
+// ---------------------------------------------------------------- history and settings
+function remember(text) {
+  if (!settings.history) return;
+  const t = text.length > TEXT_MAX ? text.slice(0, TEXT_MAX) : text;
+  history = history.filter((x) => x && x.t !== t);
+  history.unshift({ t, ts: Date.now() });
+  if (history.length > HISTORY_MAX) history.length = HISTORY_MAX;
+  store.set("fqr.history", history);
+}
+
+function renderHistory() {
+  el.hisList.replaceChildren();
+  const fmt = new Intl.DateTimeFormat(document.documentElement.lang, { dateStyle: "medium", timeStyle: "short" });
+  for (const item of history) {
+    if (!item || typeof item.t !== "string") continue;
+    const li = document.createElement("li"), b = document.createElement("button");
+    const t = document.createElement("span"), s = document.createElement("span");
+    b.type = "button"; t.className = "t"; s.className = "s";
+    t.textContent = item.t.replace(/\s+/g, " ").slice(0, 200);
+    s.textContent = (T["kind_" + classify(item.t).kind] || "") + " · " + fmt.format(new Date(item.ts || 0));
+    b.append(t, s);
+    b.addEventListener("click", () => { closeDialog(el.dlgHistory); showResults([{ text: item.t }], 0); });
+    li.append(b);
+    el.hisList.append(li);
+  }
+  el.hisEmpty.hidden = history.length > 0;
+  el.hisClear.hidden = history.length === 0;
+}
+
+el.history.addEventListener("click", () => { renderHistory(); openDialog(el.dlgHistory); });
+el.hisClear.addEventListener("click", () => { history = []; store.set("fqr.history", history); renderHistory(); });
+el.settings.addEventListener("click", () => openDialog(el.dlgSettings));
+for (const [box, key] of [[el.setContinuous, "continuous"], [el.setVibrate, "vibrate"], [el.setHistory, "history"]]) {
+  box.checked = !!settings[key];
+  box.addEventListener("change", () => {
+    settings[key] = box.checked;
+    store.set("fqr.settings", settings);
+    if (key === "history" && !box.checked) { history = []; store.set("fqr.history", history); }
+  });
+}
+
+// ---------------------------------------------------------------- controls
+el.start.addEventListener("click", startCamera);
+el.stop.addEventListener("click", () => stopCamera());
+for (const b of [el.image, el.image2]) b.addEventListener("click", () => el.file.click());
+el.file.addEventListener("change", () => {
+  const f = el.file.files && el.file.files[0];
+  el.file.value = "";
+  if (f) scanImage(f);
+});
+el.torch.addEventListener("click", async () => {
+  if (!cam.track) return;
+  const on = el.torch.getAttribute("aria-pressed") !== "true";
+  try {
+    await cam.track.applyConstraints({ advanced: [{ torch: on }] });
+    el.torch.setAttribute("aria-pressed", String(on));
+  } catch (e) { /* the device refused: leave the button as it is */ }
+});
+el.flip.addEventListener("click", async () => {
+  cam.facing = cam.facing === "environment" ? "user" : "environment";
+  stopCamera(true);
+  await startCamera();
+});
+el.zoom.addEventListener("input", () => {
+  const z = Number(el.zoom.value);
+  el.zoomOut.textContent = z.toFixed(1) + "×";
+  cam.zoomNext = z;
+  applyZoom();
+});
+
+// drop and paste an image
+el.stage.addEventListener("dragover", (e) => { e.preventDefault(); el.stage.classList.add("drag"); });
+el.stage.addEventListener("dragleave", () => el.stage.classList.remove("drag"));
+el.stage.addEventListener("drop", (e) => {
+  e.preventDefault();
+  el.stage.classList.remove("drag");
+  const f = e.dataTransfer && [...e.dataTransfer.files].find((x) => x.type.startsWith("image/"));
+  if (f) scanImage(f);
+});
+document.addEventListener("paste", (e) => {
+  const items = (e.clipboardData && e.clipboardData.items) || [];
+  for (const it of items) {
+    if (it.kind === "file" && it.type.startsWith("image/")) {
+      const f = it.getAsFile();
+      if (f) { e.preventDefault(); scanImage(f); }
+      return;
+    }
+  }
+});
+
+// the camera is released while the page is in the background
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) {
+    if (cam.scanning || cam.starting) stopCamera(true);
+  } else if (cam.wanted && !cam.scanning) {
+    startCamera();
+  }
+});
+window.addEventListener("pagehide", () => stopCamera(true));
+
+// ---------------------------------------------------------------- install and offline
+let installEvent = null;
+window.addEventListener("beforeinstallprompt", (e) => {
+  e.preventDefault();
+  installEvent = e;
+  el.install.hidden = false;
+});
+el.install.addEventListener("click", async () => {
+  if (!installEvent) return;
+  el.install.hidden = true;
+  installEvent.prompt();
+  try { await installEvent.userChoice; } catch (e) { /* dismissed */ }
+  installEvent = null;
+});
+window.addEventListener("appinstalled", () => { el.install.hidden = true; });
+
+if ("serviceWorker" in navigator && window.isSecureContext) {
+  window.addEventListener("load", async () => {
+    try {
+      // A page that was already controlled is reloaded when a new version takes over
+      // (the person asked for the update). The first visit is not: there the worker
+      // only starts to control the page, which must not interrupt anything.
+      let controlled = !!navigator.serviceWorker.controller, reloading = false;
+      navigator.serviceWorker.addEventListener("controllerchange", () => {
+        if (!controlled) { controlled = true; return; }
+        if (reloading || cam.scanning || cam.starting) return;
+        reloading = true;
+        location.reload();
+      });
+      const reg = await navigator.serviceWorker.register(BASE + "sw.js", { scope: BASE });
+      const offerUpdate = (sw) => toast(T.update_available, { label: T.reload, run: () => sw.postMessage({ type: "SKIP_WAITING" }) });
+      if (reg.waiting && navigator.serviceWorker.controller) offerUpdate(reg.waiting);
+      reg.addEventListener("updatefound", () => {
+        const sw = reg.installing;
+        if (!sw) return;
+        sw.addEventListener("statechange", () => {
+          if (sw.state !== "installed") return;
+          if (navigator.serviceWorker.controller) offerUpdate(sw);
+        });
+      });
+    } catch (e) { /* offline support is optional */ }
+  });
+}
+
+setStatus("status_idle");

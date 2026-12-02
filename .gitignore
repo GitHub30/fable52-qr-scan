@@ -4,3 +4,6 @@ __pycache__/
 bench/data/
 bench/out/
 .claude/
+web/site/
+web/tests/fixtures/
+node_modules/
