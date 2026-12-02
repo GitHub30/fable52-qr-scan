@@ -359,9 +359,46 @@ float refineQuad(const Img& im, float q[8], int N, const TPts& tp, float msPx) {
     return best;
 }
 
+// Tiny patterns: a pixel covers a good part of a module and the bilinear
+// sample mixes its neighbours in, so the image never shows the binary finder
+// template. Its correlation is then low for true finders and peaks at offsets
+// of a fraction of a module. softFinder() returns the 9x9 template as the
+// imaging blurs it (pixel aperture, lens and interpolation: about 0.6 pixels
+// in total), i.e. a matched filter; values are darkness in 0..1, in the point
+// order of fitFinder.
+const float* softFinder(float ms) {
+    enum { NSOFT = 5 };
+    struct Table {
+        float t[NSOFT][81];
+        Table() {
+            for (int s = 0; s < NSOFT; s++) {
+                const float sg = 0.30f + 0.08f * s;  // blur in modules
+                float k[5], ks = 0;
+                for (int i = -2; i <= 2; i++) ks += (k[i + 2] = std::exp(-0.5f * i * i / (sg * sg)));
+                for (int i = 0; i < 81; i++) {
+                    const int cx = i % 9 - 4, cy = i / 9 - 4;
+                    float a = 0;
+                    for (int dy = -2; dy <= 2; dy++)
+                        for (int dx = -2; dx <= 2; dx++) {
+                            int d = std::max(std::abs(cx + dx), std::abs(cy + dy));
+                            // beyond the separator: quiet zone on two sides, data on the others
+                            float v = d >= 5 ? 0.25f : ((d == 2 || d == 4) ? 0.0f : 1.0f);
+                            a += k[dx + 2] * k[dy + 2] * v;
+                        }
+                    t[s][i] = a / (ks * ks);
+                }
+            }
+        }
+    };
+    static const Table table;
+    int s = (int)std::lround((0.61f / std::max(ms, 0.8f) - 0.30f) / 0.08f);
+    return table.t[std::min((int)NSOFT - 1, std::max(0, s))];
+}
+
 // Fit a local affine frame (centre + module axes) to one finder pattern by
 // maximising the correlation with the 9x9 finder template. Returns the score.
-float fitFinder(const Img& im, P2& c, P2& au, P2& av, bool patient = false) {
+// matched: tiny patterns are fitted with the blurred template (softFinder).
+float fitFinder(const Img& im, P2& c, P2& au, P2& av, bool patient = false, bool matched = true) {
     static float tx[81], ty[81], tt[81], tw[81];
     static bool init = false;
     if (!init) {
@@ -378,6 +415,8 @@ float fitFinder(const Img& im, P2& c, P2& au, P2& av, bool patient = false) {
     }
     float p[6] = {c.x, c.y, au.x, au.y, av.x, av.y};
     const float ms = 0.5f * (std::hypot(au.x, au.y) + std::hypot(av.x, av.y));
+    // tiny patterns are scored against the template as the imaging blurs it
+    const float* tv = (matched && ms < 1.8f) ? softFinder(ms) : tt;
     bool multi = false;
     auto score = [&]() {
         double sw = 0, sv = 0, svv = 0, st = 0, stt = 0, stv = 0;
@@ -393,7 +432,7 @@ float fitFinder(const Img& im, P2& c, P2& au, P2& av, bool patient = false) {
                 v = bil(im, x, y);
             }
             v = 255.0f - v;
-            float w = tw[i], t = tt[i];
+            float w = tw[i], t = tv[i];
             sw += w; sv += w * v; svv += w * v * v; st += w * t; stt += w * t * t; stv += w * t * v;
         }
         double mv = sv / sw, mt = st / sw;
@@ -903,6 +942,325 @@ void deconvolve(const float* z, const VersionInfo& vi, float sigma, int iters, s
         for (int i = 0; i < N; i++) out[(size_t)j * N + i] = x[(size_t)(j + R) * P + (i + R)];
 }
 
+// ------------------------------------------------- tiny symbols: pixel model
+// At about one pixel per module a pixel no longer shows one module: it is the
+// mean of up to nine of them, with weights that depend on the sub-pixel phase
+// and the rotation of the grid. Sampling "the module centre" then recovers
+// little, and resampling first and deblurring afterwards throws away what the
+// interpolation mixed. The stages below model the image formation directly:
+//     pixel = offset + gain * sum over modules (weight * darkness)
+// where the weights integrate the point spread function (pixel aperture
+// convolved with a Gaussian) over the area of every module. The module values
+// are the unknowns of a box-constrained least-squares problem in which every
+// pixel is one equation; the known function patterns fix the photometry, the
+// blur width and (through the image gradient of the model) the registration.
+struct PsfTaps {
+    int n = 0;
+    float t[12], w[12], dw[12];  // sub-pixel offsets, PSF weights, weights of d/dx
+};
+PsfTaps makeTaps(float sigma) {
+    PsfTaps T;
+    const int ss = 4;  // quadrature points per pixel
+    const float s = std::max(sigma, 0.05f) * 1.41421356f;
+    const float sd = std::max(sigma, 0.2f) * 1.41421356f;  // the derivative needs a smooth profile
+    float w[12], d[12], wmax = 0;
+    for (int k = 0; k < 3 * ss; k++) {
+        float t = (k + 0.5f) / ss - 1.5f;
+        // pixel aperture (box of width one) convolved with the Gaussian
+        w[k] = 0.5f * (std::erf((t + 0.5f) / s) - std::erf((t - 0.5f) / s));
+        // derivative of that profile: the Gaussian at the two aperture edges
+        float a = (t + 0.5f) / sd, b = (t - 0.5f) / sd;
+        d[k] = (std::exp(-a * a) - std::exp(-b * b)) / (sd * 1.7724539f);
+        wmax = std::max(wmax, w[k]);
+    }
+    float sum = 0, dsum = 0;
+    for (int k = 0; k < 3 * ss; k++) {
+        if (w[k] < 2e-3f * wmax) continue;
+        T.t[T.n] = (k + 0.5f) / ss - 1.5f;
+        T.w[T.n] = w[k];
+        T.dw[T.n] = -d[k];  // d(model)/d(pixel position) = -(PSF') * scene
+        sum += w[k];
+        dsum += -d[k];
+        T.n++;
+    }
+    for (int k = 0; k < T.n; k++) {
+        T.dw[k] = (T.dw[k] - dsum / T.n) / sum;  // a constant scene has no gradient
+        T.w[k] /= sum;
+    }
+    return T;
+}
+
+enum { PM_Q = 2 };  // quiet-zone modules around the symbol that are part of the model
+struct PixModel {
+    int N = 0, P = 0;                 // modules per side, padded side (N + 2 * PM_Q)
+    std::vector<int> start, col;      // compressed rows: one row per pixel, columns = padded module index
+    std::vector<float> val, gx, gy;   // weights and (optionally) their x / y derivatives
+    std::vector<float> y, px, py, mu, mv;  // per row: grey level, pixel centre, module coordinates
+    int rows() const { return (int)y.size(); }
+    void clear(int n) {
+        N = n; P = n + 2 * PM_Q;
+        start.assign(1, 0);
+        col.clear(); val.clear(); gx.clear(); gy.clear();
+        y.clear(); px.clear(); py.clear(); mu.clear(); mv.clear();
+    }
+};
+// known module values of the padded grid: 1 dark, 0 light, -1 unknown
+void knownModules(const VersionInfo& vi, std::vector<float>& kn) {
+    const int N = vi.size, P = N + 2 * PM_Q;
+    kn.assign((size_t)P * P, 0.0f);  // quiet zone: light
+    for (int y = 0; y < N; y++)
+        for (int x = 0; x < N; x++) {
+            int8_t t = vi.tmpl[(size_t)y * N + x];
+            kn[(size_t)(y + PM_Q) * P + x + PM_Q] = t > 0 ? 1.0f : (t < 0 ? 0.0f : -1.0f);
+        }
+}
+
+// Append one row for every pixel whose centre maps into the module rectangle
+// [u0,u1) x [v0,v1) and whose footprint stays inside the padded symbol. With
+// knownOnly, pixels that touch a module of unknown value are left out.
+// Returns false if the modules are too small to be modelled.
+bool addPixRows(const Img& im, const Homog& H, const PsfTaps& T, float u0, float v0, float u1, float v1,
+                const float* kn, bool knownOnly, bool deriv, PixModel& M) {
+    const int P = M.P;
+    // inverse homography (adjugate)
+    const double i00 = H.e - H.f * H.h, i01 = H.c * H.h - H.b, i02 = H.b * H.f - H.c * H.e;
+    const double i10 = H.f * H.g - H.d, i11 = H.a - H.c * H.g, i12 = H.c * H.d - H.a * H.f;
+    const double i20 = H.d * H.h - H.e * H.g, i21 = H.b * H.g - H.a * H.h, i22 = H.a * H.e - H.b * H.d;
+    float xmin = 1e9f, xmax = -1e9f, ymin = 1e9f, ymax = -1e9f;
+    const float cu[4] = {u0, u1, u1, u0}, cv[4] = {v0, v0, v1, v1};
+    for (int k = 0; k < 4; k++) {
+        float x, y;
+        H.map(cu[k], cv[k], x, y);
+        xmin = std::min(xmin, x); xmax = std::max(xmax, x);
+        ymin = std::min(ymin, y); ymax = std::max(ymax, y);
+    }
+    const int x0 = std::max(0, (int)std::floor(xmin)), x1 = std::min(im.w - 1, (int)std::ceil(xmax));
+    const int y0 = std::max(0, (int)std::floor(ymin)), y1 = std::min(im.h - 1, (int)std::ceil(ymax));
+    enum { W = 8 };
+    float acc[W * W], ax[W * W], ay[W * W];
+    const int nt = T.n;
+    for (int py = y0; py <= y1; py++)
+        for (int px = x0; px <= x1; px++) {
+            const double x = px + 0.5, y = py + 0.5;
+            const double wi = 1.0 / (i20 * x + i21 * y + i22);
+            const float u = (float)((i00 * x + i01 * y + i02) * wi), v = (float)((i10 * x + i11 * y + i12) * wi);
+            if (u < u0 || u >= u1 || v < v0 || v >= v1) continue;
+            // the mapping is affine to a good approximation over one footprint
+            const float j00 = (float)((i00 - u * i20) * wi), j01 = (float)((i01 - u * i21) * wi);
+            const float j10 = (float)((i10 - v * i20) * wi), j11 = (float)((i11 - v * i21) * wi);
+            const float eu = 1.5f * (std::fabs(j00) + std::fabs(j01)), ev = 1.5f * (std::fabs(j10) + std::fabs(j11));
+            const int iu0 = (int)std::floor(u - eu), iv0 = (int)std::floor(v - ev);
+            const int wu = (int)std::floor(u + eu) - iu0 + 1, wv = (int)std::floor(v + ev) - iv0 + 1;
+            if (wu > W || wv > W) return false;
+            for (int k = 0; k < wv * W; k++) acc[k] = 0;
+            if (deriv)
+                for (int k = 0; k < wv * W; k++) ax[k] = ay[k] = 0;
+            const float ub = u - iu0, vb = v - iv0;
+            for (int j = 0; j < nt; j++) {
+                const float uj = ub + j01 * T.t[j], vj = vb + j11 * T.t[j];
+                for (int i = 0; i < nt; i++) {
+                    const int cu2 = (int)(uj + j00 * T.t[i]), cv2 = (int)(vj + j10 * T.t[i]);
+                    const int idx = cv2 * W + cu2;
+                    acc[idx] += T.w[i] * T.w[j];
+                    if (deriv) {
+                        ax[idx] += T.dw[i] * T.w[j];
+                        ay[idx] += T.w[i] * T.dw[j];
+                    }
+                }
+            }
+            float outside = 0, unknown = 0;
+            const size_t mark = M.col.size();
+            for (int b = 0; b < wv; b++)
+                for (int a = 0; a < wu; a++) {
+                    const float wgt = acc[b * W + a];
+                    if (wgt <= 0) continue;
+                    const int mx = iu0 + a + PM_Q, my = iv0 + b + PM_Q;
+                    if (mx < 0 || my < 0 || mx >= P || my >= P) { outside += wgt; continue; }
+                    const int id = my * P + mx;
+                    if (kn[id] < 0) unknown += wgt;
+                    M.col.push_back(id);
+                    M.val.push_back(wgt);
+                    if (deriv) { M.gx.push_back(ax[b * W + a]); M.gy.push_back(ay[b * W + a]); }
+                }
+            if (outside > 0.02f || (knownOnly && unknown > 0.01f)) {
+                M.col.resize(mark); M.val.resize(mark);
+                if (deriv) { M.gx.resize(mark); M.gy.resize(mark); }
+                continue;
+            }
+            M.start.push_back((int)M.col.size());
+            M.y.push_back((float)im.d[(size_t)py * im.stride + px]);
+            M.px.push_back((float)x); M.py.push_back((float)y);
+            M.mu.push_back(u); M.mv.push_back(v);
+        }
+    return true;
+}
+
+// p = A x
+void pixApply(const PixModel& M, const float* x, const std::vector<float>& w, std::vector<float>& p) {
+    const int R = M.rows();
+    p.resize(R);
+    for (int r = 0; r < R; r++) {
+        float s = 0;
+        for (int k = M.start[r]; k < M.start[r + 1]; k++) s += w[k] * x[M.col[k]];
+        p[r] = s;
+    }
+}
+
+// Solve the n x n system A s = b in place (Gaussian elimination, partial pivoting).
+bool solveLinear(double* A, double* b, int n) {
+    for (int c = 0; c < n; c++) {
+        int piv = c;
+        for (int r = c + 1; r < n; r++)
+            if (std::fabs(A[r * n + c]) > std::fabs(A[piv * n + c])) piv = r;
+        if (std::fabs(A[piv * n + c]) < 1e-12) return false;
+        if (piv != c) {
+            for (int k = 0; k < n; k++) std::swap(A[piv * n + k], A[c * n + k]);
+            std::swap(b[piv], b[c]);
+        }
+        for (int r = 0; r < n; r++) {
+            if (r == c) continue;
+            double f = A[r * n + c] / A[c * n + c];
+            if (f == 0) continue;
+            for (int k = c; k < n; k++) A[r * n + k] -= f * A[c * n + k];
+            b[r] -= f * b[c];
+        }
+    }
+    for (int i = 0; i < n; i++) b[i] /= A[i * n + i];
+    return true;
+}
+
+// Photometric fit  grey = white(X,Y) + gain(X,Y) * p  with p the predicted
+// darkness. planes: white level and gain vary linearly over the symbol
+// (six parameters), otherwise they are constants (two).
+struct Photo {
+    float c[6] = {0, 0, 0, 0, 0, 0};  // white: c0 + c1 X + c2 Y, gain: c3 + c4 X + c5 Y
+    float cx = 0, cy = 0, inv = 1;    // X = (px - cx) * inv
+    float r2 = 0, rms = 0;            // explained variance, residual (grey levels)
+    inline float white(float px, float py) const { return c[0] + c[1] * (px - cx) * inv + c[2] * (py - cy) * inv; }
+    inline float gain(float px, float py) const { return c[3] + c[4] * (px - cx) * inv + c[5] * (py - cy) * inv; }
+};
+bool fitPhoto(const PixModel& M, const std::vector<float>& p, bool planes, Photo& ph) {
+    const int R = M.rows(), n = planes ? 6 : 2;
+    if (R < 4 * n) return false;
+    double A[36] = {0}, b[6] = {0}, sy = 0, syy = 0;
+    for (int r = 0; r < R; r++) {
+        const double X = (M.px[r] - ph.cx) * ph.inv, Y = (M.py[r] - ph.cy) * ph.inv, pr = p[r], yv = M.y[r];
+        double f[6];
+        if (planes) { f[0] = 1; f[1] = X; f[2] = Y; f[3] = pr; f[4] = pr * X; f[5] = pr * Y; }
+        else { f[0] = 1; f[1] = pr; }
+        for (int i = 0; i < n; i++) {
+            for (int j = 0; j < n; j++) A[i * n + j] += f[i] * f[j];
+            b[i] += f[i] * yv;
+        }
+        sy += yv; syy += yv * yv;
+    }
+    for (int i = 0; i < n; i++) A[i * n + i] *= 1.0 + 1e-6;
+    if (!solveLinear(A, b, n)) return false;
+    if (planes) for (int i = 0; i < 6; i++) ph.c[i] = (float)b[i];
+    else { ph.c[0] = (float)b[0]; ph.c[1] = ph.c[2] = 0; ph.c[3] = (float)b[1]; ph.c[4] = ph.c[5] = 0; }
+    double sse = 0;
+    for (int r = 0; r < R; r++) {
+        double e = M.y[r] - ph.white(M.px[r], M.py[r]) - ph.gain(M.px[r], M.py[r]) * p[r];
+        sse += e * e;
+    }
+    const double sst = syy - sy * sy / R;
+    ph.rms = (float)std::sqrt(sse / R);
+    ph.r2 = sst > 1e-6 ? (float)(1.0 - sse / sst) : 0.0f;
+    return true;
+}
+
+// One Gauss-Newton step of the registration: displacements of the four symbol
+// corners (bilinearly interpolated over the symbol) that best explain the
+// residual e = observed - predicted darkness through the image gradient of
+// the model. affine: the fourth corner follows the other three (6 DOF).
+bool registrationStep(const PixModel& M, const float* x, const std::vector<float>& e, bool affine, float q[8]) {
+    const int R = M.rows(), n = affine ? 6 : 8;
+    double A[64] = {0}, b[8] = {0};
+    const float invN = 1.0f / M.N;
+    for (int r = 0; r < R; r++) {
+        float dx = 0, dy = 0;
+        for (int k = M.start[r]; k < M.start[r + 1]; k++) {
+            dx += M.gx[k] * x[M.col[k]];
+            dy += M.gy[k] * x[M.col[k]];
+        }
+        const float s = M.mu[r] * invN, t = M.mv[r] * invN;
+        float B[4] = {(1 - s) * (1 - t), s * (1 - t), s * t, (1 - s) * t};
+        double f[8];
+        if (affine) {  // corner 2 = corner 1 + corner 3 - corner 0
+            const float b0 = B[0] - B[2], b1 = B[1] + B[2], b3 = B[3] + B[2];
+            f[0] = dx * b0; f[1] = dy * b0; f[2] = dx * b1; f[3] = dy * b1; f[4] = dx * b3; f[5] = dy * b3;
+        } else {
+            for (int k = 0; k < 4; k++) { f[2 * k] = dx * B[k]; f[2 * k + 1] = dy * B[k]; }
+        }
+        // moving the scene by d changes the model by -grad . d, which should equal e
+        for (int i = 0; i < n; i++) {
+            for (int j = 0; j < n; j++) A[i * n + j] += f[i] * f[j];
+            b[i] -= f[i] * e[r];
+        }
+    }
+    double tr = 0;
+    for (int i = 0; i < n; i++) tr += A[i * n + i];
+    if (tr <= 0) return false;
+    for (int i = 0; i < n; i++) A[i * n + i] += 0.02 * tr / n;  // damping
+    if (!solveLinear(A, b, n)) return false;
+    float d[8];
+    if (affine) {
+        d[0] = (float)b[0]; d[1] = (float)b[1]; d[2] = (float)b[2]; d[3] = (float)b[3];
+        d[6] = (float)b[4]; d[7] = (float)b[5];
+        d[4] = d[2] + d[6] - d[0]; d[5] = d[3] + d[7] - d[1];
+    } else {
+        for (int i = 0; i < 8; i++) d[i] = (float)b[i];
+    }
+    float mx = 0;
+    for (int i = 0; i < 8; i++) mx = std::max(mx, std::fabs(d[i]));
+    const float lim = 0.7f;  // the linearisation holds for a fraction of a pixel
+    const float sc = mx > lim ? lim / mx : 1.0f;
+    for (int i = 0; i < 8; i++) q[i] += sc * d[i];
+    return true;
+}
+
+// Box-constrained least squares  min |A x - z|^2,  0 <= x <= 1, known modules
+// fixed (FISTA). x holds the start value and receives the solution.
+void solvePix(const PixModel& M, const std::vector<float>& z, const std::vector<float>& kn, int iters,
+              std::vector<float>& x) {
+    const int R = M.rows();
+    const size_t PP = (size_t)M.P * M.P;
+    // Lipschitz constant of the gradient: |A|_1 |A|_inf bounds the largest eigenvalue of A^T A
+    std::vector<float> cs(PP, 0.0f);
+    float rmax = 0;
+    for (int r = 0; r < R; r++) {
+        float rs = 0;
+        for (int k = M.start[r]; k < M.start[r + 1]; k++) { cs[M.col[k]] += M.val[k]; rs += M.val[k]; }
+        rmax = std::max(rmax, rs);
+    }
+    float cmax = 0;
+    for (size_t i = 0; i < PP; i++) cmax = std::max(cmax, cs[i]);
+    const float step = 1.0f / std::max(1e-3f, cmax * rmax);
+    std::vector<float> yk(x), xp(PP), g(PP), res(R);
+    float tk = 1;
+    for (int it = 0; it < iters; it++) {
+        for (int r = 0; r < R; r++) {
+            float s = -z[r];
+            for (int k = M.start[r]; k < M.start[r + 1]; k++) s += M.val[k] * yk[M.col[k]];
+            res[r] = s;
+        }
+        std::fill(g.begin(), g.end(), 0.0f);
+        for (int r = 0; r < R; r++) {
+            const float s = res[r];
+            for (int k = M.start[r]; k < M.start[r + 1]; k++) g[M.col[k]] += M.val[k] * s;
+        }
+        xp.swap(x);
+        for (size_t i = 0; i < PP; i++) {
+            float v = kn[i] >= 0 ? kn[i] : yk[i] - step * g[i];
+            x[i] = v < 0 ? 0 : (v > 1 ? 1 : v);
+        }
+        const float tn = 0.5f * (1 + std::sqrt(1 + 4 * tk * tk));
+        const float beta = (tk - 1) / tn;
+        tk = tn;
+        for (size_t i = 0; i < PP; i++) yk[i] = x[i] + beta * (x[i] - xp[i]);
+    }
+}
+
 // ------------------------------------------------------------------ decoding
 struct Stats {
     int candidates = 0;
@@ -958,6 +1316,706 @@ bool decodeDeblur(const std::vector<float>& z, const VersionInfo& vi, float sigm
     return false;
 }
 
+// ------------------------------------------------------------ blind deblurring
+// Heavy defocus (sigma around one module) and motion blur. The stages above
+// assume an isotropic Gaussian of known width, a grid registered against the
+// sharp function pattern template and fixed black / white levels. At this blur
+// level each of the three is too coarse: the modules are only recovered when
+// blur width, grid position and levels are right to a few percent.
+//
+// Here everything is estimated jointly from the symbol itself by alternating
+//   1. modules:  box-constrained least squares on the module grid (FISTA)
+//                for the current blur kernel,
+//   2. kernel:   weighted least squares fit of the kernel (plus a bias plane)
+//                to the known function patterns and the modules decided so
+//                far: a Gaussian of free width, or a free-form kernel when the
+//                function patterns are clearly not explained by a Gaussian
+//                (motion blur),
+//   3. grid:     Gauss-Newton on the four symbol corners against the image
+//                predicted by the current model.
+// A sub-module shift of the grid, the footprint of the sampling taps, the
+// direction of a motion blur and a wrong gain all end up in the kernel.
+//
+// The work is split in two: a cheap probe (kernel and grid from the function
+// patterns alone) tells how well a hypothesis is explained by a blurred symbol
+// and ranks versions - the timing patterns are gone at this blur level - and
+// the expensive alternation runs for the best hypotheses once everything else
+// has failed.
+namespace bd {
+enum { KR = 3, KD = 2 * KR + 1, KN = KD * KD, OBS = 2, PAD = KR + OBS };
+
+struct Model {
+    float k[KN];          // predicted darkness(j) = sum_d k[d] x(j + d) + bias(j)
+    float kx[KD], ky[KD]; // k = ky kx^T when sep
+    bool sep;
+    float b0, bu, bv;     // bias plane
+    float sigma;          // width of the Gaussian family member (0: free-form kernel)
+};
+
+// The blur operator on the padded module grid, prepared for repeated use.
+struct Op {
+    int P, N;
+    bool sep;
+    float kx[KD], ky[KD];
+    int n;                // non-zero taps of a free-form kernel
+    int off[KN];
+    float v[KN];
+};
+Op makeOp(const Model& M, int P, int N) {
+    Op o;
+    o.P = P; o.N = N; o.sep = M.sep; o.n = 0;
+    memcpy(o.kx, M.kx, sizeof(o.kx));
+    memcpy(o.ky, M.ky, sizeof(o.ky));
+    if (!M.sep)
+        for (int dy = -KR; dy <= KR; dy++)
+            for (int dx = -KR; dx <= KR; dx++) {
+                float v = M.k[(dy + KR) * KD + dx + KR];
+                if (v == 0) continue;
+                o.off[o.n] = dy * P + dx;
+                o.v[o.n++] = v;
+            }
+    return o;
+}
+
+// r = A x on the observed window (cells KR .. P-KR); other cells are left alone
+void fwd(const Op& o, const float* x, float* r, float* tmp) {
+    const int P = o.P, len = P - 2 * KR;
+    if (o.sep) {
+        for (int y = 0; y < P; y++) {
+            float* t = tmp + (size_t)y * P + KR;
+            const float* s = x + (size_t)y * P + KR;
+            for (int i = 0; i < len; i++) t[i] = 0;
+            for (int d = -KR; d <= KR; d++) {
+                const float kv = o.kx[d + KR];
+                const float* sd = s + d;
+                for (int i = 0; i < len; i++) t[i] += kv * sd[i];
+            }
+        }
+        for (int y = KR; y < P - KR; y++) {
+            float* q = r + (size_t)y * P + KR;
+            for (int i = 0; i < len; i++) q[i] = 0;
+            for (int d = -KR; d <= KR; d++) {
+                const float kv = o.ky[d + KR];
+                const float* t = tmp + (size_t)(y + d) * P + KR;
+                for (int i = 0; i < len; i++) q[i] += kv * t[i];
+            }
+        }
+        return;
+    }
+    for (int y = KR; y < P - KR; y++) {
+        float* q = r + (size_t)y * P + KR;
+        for (int i = 0; i < len; i++) q[i] = 0;
+        const float* s = x + (size_t)y * P + KR;
+        for (int k = 0; k < o.n; k++) {
+            const float* sk = s + o.off[k];
+            const float kv = o.v[k];
+            for (int i = 0; i < len; i++) q[i] += kv * sk[i];
+        }
+    }
+}
+// g = A^T r on the symbol cells (PAD .. PAD+N)
+void adj(const Op& o, const float* r, float* g, float* tmp) {
+    const int P = o.P, N = o.N;
+    if (o.sep) {
+        for (int y = PAD - KR; y < PAD + N + KR; y++) {
+            float* t = tmp + (size_t)y * P + PAD;
+            const float* s = r + (size_t)y * P + PAD;
+            for (int i = 0; i < N; i++) t[i] = 0;
+            for (int d = -KR; d <= KR; d++) {
+                const float kv = o.kx[d + KR];
+                const float* sd = s - d;
+                for (int i = 0; i < N; i++) t[i] += kv * sd[i];
+            }
+        }
+        for (int y = PAD; y < PAD + N; y++) {
+            float* q = g + (size_t)y * P + PAD;
+            for (int i = 0; i < N; i++) q[i] = 0;
+            for (int d = -KR; d <= KR; d++) {
+                const float kv = o.ky[d + KR];
+                const float* t = tmp + (size_t)(y - d) * P + PAD;
+                for (int i = 0; i < N; i++) q[i] += kv * t[i];
+            }
+        }
+        return;
+    }
+    for (int y = PAD; y < PAD + N; y++) {
+        float* q = g + (size_t)y * P + PAD;
+        for (int i = 0; i < N; i++) q[i] = 0;
+        const float* s = r + (size_t)y * P + PAD;
+        for (int k = 0; k < o.n; k++) {
+            const float* sk = s - o.off[k];
+            const float kv = o.v[k];
+            for (int i = 0; i < N; i++) q[i] += kv * sk[i];
+        }
+    }
+}
+
+struct Grid {
+    int N = 0, P = 0;
+    float white = 255, scale = 0;  // darkness = (white - grey) * scale
+    float msPx = 1;
+    std::vector<float> g;      // grey samples of the observed window
+    std::vector<float> z;      // observed darkness
+    std::vector<float> zb;     // z minus the bias plane of the current model
+    std::vector<float> w;      // observation weights (0 outside the observed window / image)
+    std::vector<float> x;      // module estimate (known modules hold their value)
+    std::vector<float> fr;     // 1 = unknown module, 0 = fixed
+    std::vector<float> xh;     // decided modules for the model fit
+    std::vector<float> conf;   // their confidence
+    std::vector<float> conf0;  // 1 for modules that are known for certain
+    std::vector<float> om;     // observation weights for the model fit
+    std::vector<float> pred, tmp;  // scratch
+    std::vector<float> y, r, gr;   // FISTA state
+    float tk = 1;
+    inline float u(int i) const { return (float)(i - P / 2) / P; }  // plane coordinate of column / row i
+};
+
+// Grey samples of the observed window (symbol plus OBS quiet zone modules) for
+// the corner quad q. Returns false for a degenerate quad.
+bool sampleWin(const Img& im, const float q[8], int N, float msPx, std::vector<float>& g, std::vector<float>* w,
+               float ox = 0, float oy = 0) {
+    Homog H;
+    if (!quadToHomog(q, N, H)) return false;
+    const int P = N + 2 * PAD;
+    g.resize((size_t)P * P);
+    int taps = msPx < 2.0f ? 1 : (msPx < 5.0f ? 2 : 3);
+    float off[3];
+    if (taps == 1) off[0] = 0;
+    else if (taps == 2) { off[0] = -0.2f; off[1] = 0.2f; }
+    else { off[0] = -0.28f; off[1] = 0; off[2] = 0.28f; }
+    const float norm = 1.0f / (taps * taps);
+    for (int j = KR; j < P - KR; j++)
+        for (int i = KR; i < P - KR; i++) {
+            const float u = i - PAD + 0.5f, v = j - PAD + 0.5f;
+            float s = 0;
+            for (int b = 0; b < taps; b++)
+                for (int a = 0; a < taps; a++) {
+                    float px, py;
+                    H.map(u + off[a], v + off[b], px, py);
+                    s += bil(im, px + ox, py + oy);
+                }
+            g[(size_t)j * P + i] = s * norm;
+            if (w) {
+                float px, py;
+                H.map(u, v, px, py);
+                const bool in = px >= 0 && py >= 0 && px <= im.w && py <= im.h;
+                // the second quiet zone ring counts half: narrow quiet zones exist
+                const bool ring2 = i < KR + 1 || j < KR + 1 || i >= P - KR - 1 || j >= P - KR - 1;
+                (*w)[(size_t)j * P + i] = in ? (ring2 ? 0.5f : 1.0f) : 0.0f;
+            }
+        }
+    return true;
+}
+
+// Cholesky solve of the symmetric positive definite n x n system M t = b
+// (row-major, upper triangle used). Returns false if M is not positive definite.
+bool cholSolve(double* M, double* b, int n) {
+    for (int i = 0; i < n; i++) {
+        for (int j = i; j < n; j++) {
+            double s = M[i * n + j];
+            for (int k = 0; k < i; k++) s -= M[k * n + i] * M[k * n + j];
+            if (i == j) {
+                if (s <= 1e-12) return false;
+                M[i * n + i] = std::sqrt(s);
+            } else {
+                M[i * n + j] = s / M[i * n + i];
+            }
+        }
+    }
+    for (int i = 0; i < n; i++) {  // forward: U^T y = b
+        double s = b[i];
+        for (int k = 0; k < i; k++) s -= M[k * n + i] * b[k];
+        b[i] = s / M[i * n + i];
+    }
+    for (int i = n - 1; i >= 0; i--) {  // backward: U t = y
+        double s = b[i];
+        for (int k = i + 1; k < n; k++) s -= M[i * n + k] * b[k];
+        b[i] = s / M[i * n + i];
+    }
+    return true;
+}
+
+// module box integrated Gaussian, normalised to unit sum
+void gaussKern(float sigma, Model& M) {
+    float s = 0;
+    const float c = 1.0f / (sigma * 1.41421356f);
+    for (int i = -KR; i <= KR; i++) s += (M.kx[i + KR] = std::erf((i + 0.5f) * c) - std::erf((i - 0.5f) * c));
+    for (int i = 0; i < KD; i++) M.ky[i] = (M.kx[i] /= s);
+    for (int j = 0; j < KD; j++)
+        for (int i = 0; i < KD; i++) M.k[j * KD + i] = M.ky[j] * M.kx[i];
+    M.sep = true;
+    M.sigma = sigma;
+}
+
+// Weights of the model fit: an observation counts by how much of its kernel
+// footprint is covered by modules whose value is known or confidently decided.
+void fitWeights(Grid& G, const Model& M) {
+    Model M2;
+    memset(&M2, 0, sizeof(M2));
+    float s = 0;
+    for (int i = 0; i < KN; i++) s += (M2.k[i] = M.k[i] * M.k[i]);
+    if (s <= 0) return;
+    for (int i = 0; i < KN; i++) M2.k[i] /= s;
+    M2.sep = false;
+    fwd(makeOp(M2, G.P, G.N), G.conf.data(), G.om.data(), G.tmp.data());
+    for (size_t p = 0; p < G.om.size(); p++) {
+        float c = std::min(1.0f, G.om[p]);
+        G.om[p] = G.w[p] * c * c;
+    }
+}
+
+// Weighted least squares z ~ a * D + b0 + bu * u + bv * v over the window.
+// Returns the weighted rms residual (and the variance of z in *var).
+float fitAffine(const Grid& G, const float* D, bool gain, double th[4], double* var = nullptr, double pen = 0) {
+    const int P = G.P, n = gain ? 4 : 3;
+    double M[16] = {0}, rhs[4] = {0}, zz = 0, sw = 0, sz = 0;
+    M[0] = pen;
+    for (int j = KR; j < P - KR; j++)
+        for (int i = KR; i < P - KR; i++) {
+            const size_t p = (size_t)j * P + i;
+            const double w = G.om[p];
+            if (w <= 0) continue;
+            const double z = gain ? G.z[p] : G.z[p] - D[p];
+            double a[4];
+            int m = 0;
+            if (gain) a[m++] = D[p];
+            a[m++] = 1; a[m++] = G.u(i); a[m++] = G.u(j);
+            for (int r = 0; r < n; r++) {
+                for (int c2 = r; c2 < n; c2++) M[r * n + c2] += w * a[r] * a[c2];
+                rhs[r] += w * a[r] * z;
+            }
+            zz += w * z * z; sw += w; sz += w * z;
+        }
+    if (sw <= 0) return 1e9f;
+    double b[4];
+    for (int r = 0; r < n; r++) {
+        b[r] = rhs[r];
+        M[r * n + r] += 1e-9 * sw;
+    }
+    if (!cholSolve(M, b, n)) return 1e9f;
+    double sse = zz;
+    for (int r = 0; r < n; r++) sse -= b[r] * rhs[r];
+    if (gain) { th[0] = b[0]; th[1] = b[1]; th[2] = b[2]; th[3] = b[3]; }
+    else { th[0] = 1; th[1] = b[0]; th[2] = b[1]; th[3] = b[2]; }
+    if (var) *var = zz / sw - (sz / sw) * (sz / sw);
+    return (float)std::sqrt(std::max(0.0, sse / sw));
+}
+
+// Best Gaussian kernel (width, gain, bias plane) for the decided modules.
+// The width is searched around M.sigma when that is set.
+float fitGauss(Grid& G, Model& M, double* var = nullptr) {
+    float best = 1e9f, bs = 0;
+    double bth[4] = {1, 0, 0, 0};
+    Model T;
+    auto eval = [&](float s) {
+        if (s < 0.3f || s > 1.8f) return;
+        gaussKern(s, T);
+        fwd(makeOp(T, G.P, G.N), G.xh.data(), G.pred.data(), G.tmp.data());
+        double pen = 0;
+        double th[4] = {1, 0, 0, 0};
+        float r = fitAffine(G, G.pred.data(), true, th, var, pen);
+        if (r < best) { best = r; bs = s; memcpy(bth, th, sizeof(th)); }
+    };
+    float step = 0.05f;
+    if (M.sigma > 0) {
+        eval(M.sigma);
+    } else {
+        for (float s = 0.4f; s <= 1.75f; s += 0.15f) eval(s);
+        step = 0.075f;
+    }
+    for (; step > 0.01f; step *= 0.5f) {  // bracket and halve
+        const float c0 = bs;
+        eval(c0 - step); eval(c0 + step);
+    }
+    if (best > 1e8f) return best;
+    gaussKern(bs, M);
+    for (int i = 0; i < KN; i++) M.k[i] *= (float)bth[0];
+    for (int i = 0; i < KD; i++) M.kx[i] *= (float)bth[0];
+    M.b0 = (float)bth[1]; M.bu = (float)bth[2]; M.bv = (float)bth[3];
+    return best;
+}
+
+// Free-form kernel of radius `rad` (plus bias plane) by ridge regression
+// towards the previous kernel. Negative taps are clipped: a blur is positive.
+float fitFree(Grid& G, Model& M, int rad, float ridge) {
+    const int P = G.P, kd = 2 * rad + 1, nk = kd * kd, n = nk + 3;
+    std::vector<double> A((size_t)n * n, 0.0), rhs(n, 0.0);
+    double a[KN + 3];
+    int offs[KN], kidx[KN];
+    for (int dy = -rad, m = 0; dy <= rad; dy++)
+        for (int dx = -rad; dx <= rad; dx++, m++) {
+            offs[m] = dy * P + dx;
+            kidx[m] = (dy + KR) * KD + dx + KR;
+        }
+    double sw = 0;
+    for (int j = KR; j < P - KR; j++)
+        for (int i = KR; i < P - KR; i++) {
+            const size_t p = (size_t)j * P + i;
+            const double w = G.om[p];
+            if (w <= 1e-4) continue;
+            const float* xp = G.xh.data() + p;
+            for (int m = 0; m < nk; m++) a[m] = xp[offs[m]];
+            a[nk] = 1; a[nk + 1] = G.u(i); a[nk + 2] = G.u(j);
+            const double z = G.z[p];
+            for (int r = 0; r < n; r++) {
+                const double wa = w * a[r];
+                if (wa == 0) continue;
+                double* row = A.data() + (size_t)r * n;
+                for (int c2 = r; c2 < n; c2++) row[c2] += wa * a[c2];
+                rhs[r] += wa * z;
+            }
+            sw += w;
+        }
+    if (sw <= 0) return 1e9f;
+    for (int m = 0; m < nk; m++) {
+        A[(size_t)m * n + m] += ridge * sw;
+        rhs[m] += ridge * sw * M.k[kidx[m]];
+    }
+    for (int r = nk; r < n; r++) A[(size_t)r * n + r] += 1e-9 * sw;
+    if (!cholSolve(A.data(), rhs.data(), n)) return 1e9f;
+    float kmax = 0;
+    for (int m = 0; m < nk; m++) kmax = std::max(kmax, (float)rhs[m]);
+    if (kmax <= 0) return 1e9f;
+    for (int i = 0; i < KN; i++) M.k[i] = 0;
+    for (int m = 0; m < nk; m++) {
+        float v = (float)rhs[m];
+        M.k[kidx[m]] = v < 0.004f * kmax ? 0.0f : v;  // also drops taps that only cost time
+    }
+    M.sigma = 0;
+    M.sep = false;
+    // bias plane for the clipped kernel
+    fwd(makeOp(M, P, G.N), G.xh.data(), G.pred.data(), G.tmp.data());
+    double th[4] = {1, 0, 0, 0};
+    float res = fitAffine(G, G.pred.data(), false, th);
+    M.b0 = (float)th[1]; M.bu = (float)th[2]; M.bv = (float)th[3];
+    return res;
+}
+
+void applyBias(Grid& G, const Model& M) {
+    const int P = G.P;
+    for (int j = 0; j < P; j++)
+        for (int i = 0; i < P; i++) {
+            const size_t p = (size_t)j * P + i;
+            G.zb[p] = G.z[p] - (M.b0 + M.bu * G.u(i) + M.bv * G.u(j));
+        }
+}
+
+// Box-constrained least squares for the unknown modules (FISTA). The momentum
+// is kept across calls unless `restart` is set: the model changes little from
+// one round to the next.
+void solveModules(Grid& G, const Model& M, int iters, bool restart) {
+    const int P = G.P, N = G.N;
+    float sa = 0;
+    for (int i = 0; i < KN; i++) sa += std::fabs(M.k[i]);
+    if (sa <= 1e-6f) return;
+    const float invL = 1.0f / (sa * sa);
+    const Op op = makeOp(M, P, N);
+    if (restart) {
+        G.y = G.x;
+        G.tk = 1;
+    }
+    const size_t PP = (size_t)P * P;
+    for (int it = 0; it < iters; it++) {
+        fwd(op, G.y.data(), G.r.data(), G.tmp.data());
+        for (size_t p = 0; p < PP; p++) G.r[p] = G.w[p] * (G.r[p] - G.zb[p]);
+        adj(op, G.r.data(), G.gr.data(), G.tmp.data());
+        const float tn = 0.5f * (1 + std::sqrt(1 + 4 * G.tk * G.tk));
+        const float beta = (G.tk - 1) / tn;
+        G.tk = tn;
+        for (int j = PAD; j < PAD + N; j++) {
+            float* x = G.x.data() + (size_t)j * P;
+            float* y = G.y.data() + (size_t)j * P;
+            const float* g = G.gr.data() + (size_t)j * P;
+            const float* f = G.fr.data() + (size_t)j * P;
+            for (int i = PAD; i < PAD + N; i++) {
+                const float xo = x[i];
+                float v = y[i] - g[i] * invL;
+                v = v < 0 ? 0 : (v > 1 ? 1 : v);
+                v = xo + f[i] * (v - xo);
+                x[i] = v;
+                y[i] = v + beta * (v - xo);
+            }
+        }
+    }
+}
+
+// Decisions and confidences for the model fit from the current estimate.
+void decide(Grid& G) {
+    for (size_t p = 0; p < G.x.size(); p++) {
+        if (G.fr[p] != 0) {
+            G.xh[p] = G.x[p] > 0.5f ? 1.0f : 0.0f;
+            G.conf[p] = std::fabs(2 * G.x[p] - 1);
+        } else {
+            G.xh[p] = G.x[p];
+            G.conf[p] = G.conf0[p];
+        }
+    }
+}
+
+// Gauss-Newton steps on the corner coordinates: minimise the weighted squared
+// difference between the sampled window and the model prediction for the
+// decided modules. Updates q, G.g and G.z.
+void refineGrid(const Img& im, Grid& G, const Model& M, float q[8], const float q0[8], int iters) {
+    const int P = G.P, N = G.N;
+    const size_t PP = (size_t)P * P;
+    fwd(makeOp(M, P, N), G.xh.data(), G.pred.data(), G.tmp.data());
+    for (int j = KR; j < P - KR; j++)
+        for (int i = KR; i < P - KR; i++)
+            G.pred[(size_t)j * P + i] += M.b0 + M.bu * G.u(i) + M.bv * G.u(j);
+    auto cost = [&](const std::vector<float>& g) {
+        double c = 0;
+        for (size_t p = 0; p < PP; p++) {
+            if (G.om[p] <= 0) continue;
+            double r = (G.white - g[p]) * G.scale - G.pred[p];
+            c += G.om[p] * r * r;
+        }
+        return c;
+    };
+    std::vector<float> g1(PP), gc(PP), gx(PP), gy(PP);
+    double c0 = cost(G.g);
+    // the image is smooth on the module scale here: one-sided differences of
+    // single samples do for the gradient
+    const float dpx = std::max(0.25f, 0.1f * G.msPx), eps = 0.25f;
+    for (int it = 0; it < iters; it++) {
+        // image gradient at the samples, and the motion of every sample with each corner coordinate
+        if (!sampleWin(im, q, N, 1.0f, gc, nullptr) || !sampleWin(im, q, N, 1.0f, gx, nullptr, dpx, 0) ||
+            !sampleWin(im, q, N, 1.0f, gy, nullptr, 0, dpx))
+            return;
+        Homog H0, Hk[8];
+        if (!quadToHomog(q, N, H0)) return;
+        for (int k = 0; k < 8; k++) {
+            float q2[8];
+            memcpy(q2, q, sizeof(q2));
+            q2[k] += eps;
+            if (!quadToHomog(q2, N, Hk[k])) return;
+        }
+        double JTJ[64] = {0}, grad[8] = {0};
+        for (int j = KR; j < P - KR; j++)
+            for (int i = KR; i < P - KR; i++) {
+                const size_t p = (size_t)j * P + i;
+                const double w = G.om[p];
+                if (w <= 0) continue;
+                const float u = i - PAD + 0.5f, v = j - PAD + 0.5f;
+                float x0, y0;
+                H0.map(u, v, x0, y0);
+                const float ddx = (gx[p] - gc[p]) / dpx, ddy = (gy[p] - gc[p]) / dpx;
+                double J[8];
+                for (int k = 0; k < 8; k++) {
+                    float xk, yk;
+                    Hk[k].map(u, v, xk, yk);
+                    J[k] = -G.scale * (ddx * (xk - x0) + ddy * (yk - y0)) / eps;  // d residual / d q_k
+                }
+                const double r = (G.white - G.g[p]) * G.scale - G.pred[p];
+                for (int a = 0; a < 8; a++) {
+                    const double ja = w * J[a];
+                    grad[a] += ja * r;
+                    for (int b = a; b < 8; b++) JTJ[a * 8 + b] += ja * J[b];
+                }
+            }
+        double tr = 0;
+        for (int a = 0; a < 8; a++) tr += JTJ[a * 8 + a];
+        if (tr <= 0) return;
+        bool ok = false;
+        double lam = 1e-3 * tr / 8;
+        for (int attempt = 0; attempt < 3 && !ok; attempt++, lam *= 10) {
+            double A[64], b[8];
+            memcpy(A, JTJ, sizeof(A));
+            for (int a = 0; a < 8; a++) { A[a * 8 + a] += lam; b[a] = -grad[a]; }
+            if (!cholSolve(A, b, 8)) continue;
+            float q2[8];
+            bool sane = true;
+            for (int a = 0; a < 8; a++) {
+                q2[a] = q[a] + (float)b[a];
+                // the start registration is good to a fraction of a module
+                sane &= std::fabs(q2[a] - q0[a]) < 1.5f * G.msPx;
+            }
+            if (!sane || !sampleWin(im, q2, N, G.msPx, g1, nullptr)) continue;
+            double c1 = cost(g1);
+            if (c1 < c0) {
+                memcpy(q, q2, sizeof(q2));
+                G.g.swap(g1);
+                c0 = c1;
+                ok = true;
+            }
+        }
+        if (!ok) break;
+    }
+    for (size_t p = 0; p < PP; p++) G.z[p] = (G.white - G.g[p]) * G.scale;
+}
+
+// Sample the window for quad q and set up the known / unknown modules.
+// white / scale are taken over when already set (scale > 0).
+bool setup(const Img& im, const VersionInfo& vi, const float q[8], float msPx, Grid& G) {
+    const int N = vi.size, P = N + 2 * PAD;
+    const size_t PP = (size_t)P * P;
+    G.N = N; G.P = P; G.msPx = msPx;
+    G.w.assign(PP, 0);
+    if (!sampleWin(im, q, N, msPx, G.g, &G.w)) return false;
+    for (auto* v : {&G.z, &G.zb, &G.x, &G.fr, &G.xh, &G.conf, &G.conf0, &G.om, &G.pred, &G.tmp, &G.y, &G.r, &G.gr})
+        v->assign(PP, 0);
+    if (G.scale <= 0) {
+        // rough black / white levels; the kernel fit absorbs what is left
+        std::vector<float> t;
+        t.reserve((size_t)(N + 2) * (N + 2));
+        for (int j = PAD - 1; j < PAD + N + 1; j++)
+            for (int i = PAD - 1; i < PAD + N + 1; i++) t.push_back(G.g[(size_t)j * P + i]);
+        size_t lo = t.size() * 3 / 100, hi = t.size() * 97 / 100;
+        std::nth_element(t.begin(), t.begin() + lo, t.end());
+        float black = t[lo];
+        std::nth_element(t.begin(), t.begin() + hi, t.end());
+        float white = t[hi];
+        if (white - black < 12.0f) return false;
+        G.white = white;
+        G.scale = 1.0f / (white - black);
+    }
+    for (size_t p = 0; p < PP; p++) G.z[p] = (G.white - G.g[p]) * G.scale;
+    // known modules: function patterns and two rings of quiet zone
+    for (int j = 0; j < P; j++)
+        for (int i = 0; i < P; i++) {
+            const size_t p = (size_t)j * P + i;
+            const int mx = i - PAD, my = j - PAD;
+            if (mx >= 0 && my >= 0 && mx < N && my < N) {
+                int8_t t = vi.tmpl[(size_t)my * N + mx];
+                if (t) { G.x[p] = t > 0 ? 1.0f : 0.0f; G.conf0[p] = 1; }
+                else { G.x[p] = 0.5f; G.fr[p] = 1; }
+            } else if (mx >= -2 && my >= -2 && mx < N + 2 && my < N + 2) {
+                G.conf0[p] = 1;
+            }
+        }
+    G.xh = G.x;
+    G.conf = G.conf0;
+    return true;
+}
+
+} // namespace bd
+
+// A hypothesis for the blind stage: registration and blur model from the probe.
+struct BlindCand {
+    int ver;
+    float q[8];
+    float msPx;
+    float r2;             // fraction of the function pattern variance explained by the blur model
+    float white, scale;
+    bool freeForm;
+    bd::Model M;
+    int stamp = 0;        // order of arrival
+    bool tried = false;   // went through blindSolve already
+};
+
+// Probe: blur kernel and grid from the function patterns alone. Cheap; the
+// explained variance tells blurred symbols from everything else and the
+// right version from its neighbours.
+// Returns 0 when the hypothesis is dismissed at once (next to no work done),
+// 1 when it is rejected after the first pass, 2 when `out` is filled.
+int blindProbe(const Img& im, const VersionInfo& vi, const float q[8], float msPx, bool trace, BlindCand& out) {
+    using namespace bd;
+    Grid G;
+    if (!setup(im, vi, q, msPx, G)) return 0;
+    float qw[8];
+    memcpy(qw, q, sizeof(qw));
+    Model M, MF;
+    memset(&M, 0, sizeof(M));
+    gaussKern(0.9f, M);
+    bool freeForm = false;
+    double var = 0;
+    float resA = 1e9f;
+    fitWeights(G, M);
+    {
+        // Anything like a blurred symbol is at least roughly explained by a
+        // middling Gaussian; most accidental hypotheses end here.
+        fwd(makeOp(M, G.P, G.N), G.xh.data(), G.pred.data(), G.tmp.data());
+        double th[4] = {1, 0, 0, 0};
+        float r0 = fitAffine(G, G.pred.data(), true, th, &var);
+        if (trace) fprintf(stderr, "   blind probe v%d: first look R2 %.3f\n", vi.version, 1.0 - (double)r0 * r0 / std::max(1e-9, var));
+        if (r0 > 1e8f || var <= 1e-6 || (double)r0 * r0 > 0.7 * var || th[0] <= 0) return 0;
+    }
+    for (int pass = 0; pass < 2; pass++) {
+        if (pass) fitWeights(G, M);
+        Model MG = M;
+        float rG = 1e9f, rF = 1e9f;
+        if (pass == 0 || !freeForm) {
+            if (pass == 0) MG.sigma = 0;
+            rG = fitGauss(G, MG, &var);
+        }
+        if (pass == 0 || freeForm) {
+            memset(&MF, 0, sizeof(MF));
+            rF = fitFree(G, MF, 2, 1e-3f);
+        }
+        // a free 5x5 kernel that explains the function patterns much better
+        // than any Gaussian: motion blur
+        if (pass == 0) freeForm = rF < 0.8f * rG;
+        M = freeForm ? MF : MG;
+        resA = freeForm ? rF : rG;
+        if (resA > 1e8f || var <= 1e-6) return 1;
+        if (pass == 0 && (double)resA * resA > 0.5 * var) return 1;  // nothing like a blurred symbol
+        if (trace)
+            fprintf(stderr, "   blind probe v%d pass %d: gauss sigma %.3f res %.4f | free res %.4f -> %s  R2 %.3f\n", vi.version,
+                    pass, MG.sigma, rG, rF, freeForm ? "free" : "gauss", 1.0 - (double)resA * resA / var);
+        refineGrid(im, G, M, qw, q, pass + 1);
+    }
+    out.ver = vi.version;
+    memcpy(out.q, qw, sizeof(qw));
+    out.msPx = msPx;
+    out.r2 = (float)(1.0 - (double)resA * resA / var);
+    out.white = G.white;
+    out.scale = G.scale;
+    out.freeForm = freeForm;
+    out.M = M;
+    return 2;
+}
+
+// The expensive part: alternate modules / kernel / grid and try to decode.
+bool blindSolve(const Img& im, const VersionInfo& vi, BlindCand& cand, int effort, bool trace, Result& res) {
+    using namespace bd;
+    Grid G;
+    G.white = cand.white;
+    G.scale = cand.scale;
+    if (!setup(im, vi, cand.q, cand.msPx, G)) return false;
+    const int N = G.N, P = G.P;
+    const size_t PP = (size_t)P * P;
+    float qw[8], q0[8];
+    memcpy(qw, cand.q, sizeof(qw));
+    memcpy(q0, cand.q, sizeof(q0));
+    Model M = cand.M;
+    const bool freeForm = cand.freeForm;
+    for (size_t p = 0; p < PP; p++)
+        if (G.fr[p] != 0) G.x[p] = std::min(1.0f, std::max(0.0f, G.z[p]));
+    std::vector<float> soft((size_t)N * N);
+    auto tryDecode = [&]() {
+        for (int j = 0; j < N; j++)
+            for (int i = 0; i < N; i++) soft[(size_t)j * N + i] = G.x[(size_t)(j + PAD) * P + i + PAD] - 0.5f;
+        if (!decodeSoft(soft, vi, false, res)) return false;
+        memcpy(res.corners, qw, sizeof(qw));
+        res.framesUsed = 1;
+        return true;
+    };
+    auto dump = [&](const char* tag, float rr) {
+        if (!trace) return;
+        fprintf(stderr, "   blind %s: res %.4f sigma %.3f x ", tag, rr, M.sigma);
+        for (int j = 0; j < N; j++)
+            for (int i = 0; i < N; i++) fputc(G.x[(size_t)(j + PAD) * P + i + PAD] > 0.5f ? '1' : '0', stderr);
+        fputc('\n', stderr);
+    };
+    const int rounds = effort >= 2 ? 5 : 3;
+    for (int rd = 0; rd < rounds; rd++) {
+        applyBias(G, M);
+        solveModules(G, M, 150, true);
+        if (tryDecode()) return true;
+        decide(G);
+        fitWeights(G, M);
+        float rr;
+        if (!freeForm) rr = fitGauss(G, M);
+        else rr = fitFree(G, M, rd < 2 ? 2 : KR, 3e-3f);
+        if (rr > 1e8f) return false;
+        refineGrid(im, G, M, qw, q0, 1);
+        dump("round", rr);
+    }
+    applyBias(G, M);
+    solveModules(G, M, 300, true);
+    dump("final", 0);
+    return tryDecode();
+}
+
 struct Collected {
     int version;
     float score;
@@ -975,13 +2033,229 @@ struct Ctx {
     std::vector<Tried> tried;   // hypotheses that already went through the full pipeline
     int heavyBudget = 0;        // remaining refine + deblur attempts
     int heavyBudgetInit = 0;
+    std::vector<BlindCand> blindCands;  // blurred hypotheses for the blind stage (see runBlind)
+    int blindProbes = 0;        // remaining probes for such hypotheses
+    int blindSolves = 0;        // remaining runs of the expensive blind stage
+    int blurOnlyLeft = 0;       // remaining blob triples that are judged by the blur probe alone
+    int blindSeen = 0;          // probes that looked like a blurred symbol
     float noise = 0;            // estimated sensor noise sigma of the input
     std::vector<FitEntry> microCand;  // finders to try as Micro QR symbols
     bool lastPlausible = true;  // did the last tryVersion pass the function pattern check?
     bool allowPairs = false;    // also try symbols with a hidden finder (second pass)
     bool trace = false;
+    // tiny symbols (see runTiny): small finder candidates of all passes, and the fitted ones
+    std::vector<Finder> tinyPool;
+    size_t tinySeen = 0;             // pool entries already looked at
+    std::vector<Finder> tinyF;       // fitted finders (Finder.ms: module size along the image axes)
+    std::vector<FitEntry> tinyFits;  // their frames, index aligned with tinyF
+    size_t tinyTried = 0;            // finders that already took part in the triple search
+    size_t tinySearched = 0;         // finders already used as seeds
+    int tinySeeds = 0;               // seeded searches done
+    int tinyBudget = -1;             // heavy attempts left for the tiny pass (-1: not set yet)
 };
 #define TRACE(...) do { if (c.trace) fprintf(stderr, __VA_ARGS__); } while (0)
+
+// Tiny symbols: decode through the pixel model (see PixModel). q holds the
+// registration found so far (symbol corners) and is refined on the way.
+//  1. The three finder zones, whose modules are all known, give the blur
+//     width, the photometry and an affine registration update. A hypothesis
+//     that cannot explain its own finder zones ends here.
+//  2. All pixels of the symbol are solved for the module values.
+//  3. The solution (alignment patterns, timing, data) drives a registration
+//     update of all four corners, and the solve is repeated.
+bool decodeTiny(Ctx& c, float q[8], const VersionInfo& vi, Result& res) {
+    const int N = vi.size;
+    const Img& im = c.im;
+    const float Q = (float)PM_Q;
+    std::vector<float> kn, x0;
+    knownModules(vi, kn);
+    x0 = kn;
+    for (float& v : x0)
+        if (v < 0) v = 0.5f;
+    Photo ph;
+    ph.cx = 0.25f * (q[0] + q[2] + q[4] + q[6]);
+    ph.cy = 0.25f * (q[1] + q[3] + q[5] + q[7]);
+    ph.inv = 2.0f / std::max(4.0f, std::hypot(q[4] - q[0], q[5] - q[1]));
+    PixModel Z, M;
+    std::vector<float> p, e, z;
+    // residual in darkness units; false if the photometry is not that of a dark-on-light symbol
+    auto residual = [&](const PixModel& m) {
+        const int R = m.rows();
+        e.resize(R);
+        for (int r = 0; r < R; r++) {
+            const float g = ph.gain(m.px[r], m.py[r]);
+            if (g > -6.0f) return false;
+            e[r] = (m.y[r] - ph.white(m.px[r], m.py[r])) / g - p[r];
+        }
+        return true;
+    };
+    auto zones = [&](float sigma, bool deriv) {
+        Homog H;
+        if (!quadToHomog(q, N, H)) return false;
+        const PsfTaps T = makeTaps(sigma);
+        Z.clear(N);
+        if (!addPixRows(im, H, T, -Q, -Q, 8, 8, kn.data(), true, deriv, Z) ||
+            !addPixRows(im, H, T, N - 8.0f, -Q, N + Q, 8, kn.data(), true, deriv, Z) ||
+            !addPixRows(im, H, T, -Q, N - 8.0f, 8, N + Q, kn.data(), true, deriv, Z))
+            return false;
+        if (Z.rows() < 60) return false;
+        pixApply(Z, x0.data(), Z.val, p);
+        return fitPhoto(Z, p, true, ph);
+    };
+    auto align = [&](float sigma, int steps) {
+        for (int i = 0; i < steps; i++) {
+            if (!zones(sigma, true) || !residual(Z)) return false;
+            if (!registrationStep(Z, x0.data(), e, true, q)) return false;
+        }
+        return true;
+    };
+    float sigma = 0.45f;
+    const auto t0 = std::chrono::steady_clock::now();
+    // A first look before any optimisation: the registration handed in is
+    // good to about half a pixel, which leaves a true symbol with most of
+    // its finder zones explained. Whatever explains nothing is dropped.
+    if (!zones(sigma, false)) return false;
+    TRACE("  v%d pixel model: first look r2 %.3f\n", vi.version, ph.r2);
+    if (ph.r2 < 0.25f) return false;
+    if (!align(sigma, 2)) return false;
+    // Blur width: the one that explains the finder zones best. Three widths
+    // bracket the minimum of the residual (the bracket moves if the minimum
+    // lies at its border); the vertex of the parabola through them is taken.
+    {
+        const float h = 0.17f;
+        float sg[3] = {sigma - h, sigma, sigma + h}, rm[3];
+        for (int k = 0; k < 3; k++) {
+            if (!zones(sg[k], false)) return false;
+            rm[k] = ph.rms;
+        }
+        for (int shift = 0; shift < 2; shift++) {
+            const bool down = rm[0] < rm[1] && rm[0] <= rm[2] && sg[0] - h > 0.05f;
+            const bool up = rm[2] < rm[1] && rm[2] < rm[0];
+            if (!down && !up) break;
+            const int keep = down ? 0 : 2, drop = down ? 2 : 0;
+            sg[drop] = sg[1]; rm[drop] = rm[1];
+            sg[1] = sg[keep]; rm[1] = rm[keep];
+            sg[keep] = sg[1] + (down ? -h : h);
+            if (!zones(sg[keep], false)) return false;
+            rm[keep] = ph.rms;
+        }
+        const float den = rm[0] - 2 * rm[1] + rm[2];
+        int m = rm[0] < rm[1] ? (rm[0] < rm[2] ? 0 : 2) : (rm[1] <= rm[2] ? 1 : 2);
+        sigma = sg[m];
+        if (m == 1 && den > 1e-4f) sigma = sg[1] + 0.5f * h * (rm[0] - rm[2]) / den;
+        sigma = std::min(sg[2], std::max(sg[0], sigma));
+    }
+    if (!align(sigma, 1)) return false;
+    if (!zones(sigma, false)) return false;
+    TRACE("  v%d pixel model: sigma %.2f px, finder zones r2 %.3f rms %.1f (%d px, %.2f ms)\n", vi.version, sigma, ph.r2,
+          ph.rms, Z.rows(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+    if (ph.r2 < 0.80f || !residual(Z)) return false;
+
+    std::vector<float> x(x0), soft((size_t)N * N);
+    const PsfTaps T = makeTaps(sigma);
+    static const int iters[3] = {40, 60, 80};
+    for (int round = 0; round < 3; round++) {
+        Homog H;
+        if (!quadToHomog(q, N, H)) return false;
+        M.clear(N);
+        const bool more = round < 2;
+        if (!addPixRows(im, H, T, -Q, -Q, N + Q, N + Q, kn.data(), false, more, M)) return false;
+        if (M.rows() < N * N * 3 / 5) return false;
+        const int R = M.rows();
+        z.resize(R);
+        for (int r = 0; r < R; r++) {
+            const float g = ph.gain(M.px[r], M.py[r]);
+            if (g > -6.0f) return false;
+            z[r] = (M.y[r] - ph.white(M.px[r], M.py[r])) / g;
+        }
+        solvePix(M, z, kn, iters[round], x);
+        const int P = M.P;
+        for (int j = 0; j < N; j++)
+            for (int i = 0; i < N; i++) soft[(size_t)j * N + i] = x[(size_t)(j + PM_Q) * P + i + PM_Q] - 0.5f;
+        if (decodeSoft(soft, vi, true, res)) return true;
+        if (!more) break;
+        // photometry and registration from the whole symbol
+        pixApply(M, x.data(), M.val, p);
+        Photo ph2 = ph;
+        if (fitPhoto(M, p, true, ph2)) ph = ph2;
+        TRACE("  v%d pixel model: round %d r2 %.3f rms %.1f (%d px, %.2f ms)\n", vi.version, round, ph.r2, ph.rms, R,
+              std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+        if (!residual(M) || !registrationStep(M, x.data(), e, false, q)) return false;
+    }
+    return false;
+}
+
+bool sameSymbol(const Result& a, const Result& b);
+
+// Probe a registered hypothesis for the blind stage and remember it when it
+// looks like a blurred symbol.
+void addBlindCand(Ctx& c, const VersionInfo& vi, const float q[8], float msPx) {
+    if (c.blindProbes <= 0) return;
+    BlindCand bc;
+    auto t0 = std::chrono::steady_clock::now();
+    const int st = blindProbe(c.im, vi, q, msPx, c.trace, bc);
+    TRACE("   blind probe v%d: %.2f ms\n", vi.version, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+    if (st > 0) c.blindProbes -= std::max(1, vi.size * vi.size / 1000);  // the work grows with the symbol area
+    if (st < 2 || bc.r2 < 0.8f) return;
+    bc.stamp = ++c.blindSeen;
+    if (bc.r2 < 0.85f) return;
+    for (BlindCand& o : c.blindCands) {  // seen before: keep the better explained registration
+        if (o.ver != bc.ver) continue;
+        float d = 0;
+        for (int i = 0; i < 8; i++) d = std::max(d, std::fabs(o.q[i] - bc.q[i]));
+        if (d < msPx) {
+            if (bc.r2 > o.r2 && !o.tried) o = bc;
+            return;
+        }
+    }
+    c.blindCands.push_back(bc);
+}
+
+inline bool insideQuad(const float* q, float x, float y) {
+    bool pos = false, neg = false;
+    for (int i = 0; i < 4; i++) {
+        int j = (i + 1) & 3;
+        float cr = (q[2 * j] - q[2 * i]) * (y - q[2 * i + 1]) - (q[2 * j + 1] - q[2 * i + 1]) * (x - q[2 * i]);
+        if (cr > 0) pos = true; else neg = true;
+    }
+    return !(pos && neg);
+}
+
+// Run the expensive blind stage for one hypothesis.
+bool solveBlindCand(Ctx& c, BlindCand& bc, Result& res) {
+    c.blindSolves--;
+    bc.tried = true;
+    auto t0 = std::chrono::steady_clock::now();
+    const bool ok = blindSolve(c.im, versionInfo(bc.ver), bc, c.opt.effort, c.trace, res);
+    TRACE(" blind stage: v%d R2 %.3f %s, %.2f ms\n", bc.ver, bc.r2, ok ? "decoded" : "failed",
+          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+    if (ok) TRACE("  v%d decoded (blind)\n", bc.ver);
+    return ok;
+}
+
+// Last resort, after every other strategy: blind deblurring of the remaining
+// hypotheses that are best explained by a blurred symbol.
+void runBlind(Ctx& c, std::vector<Result>& results) {
+    if (c.blindCands.empty() || (!results.empty() && !c.opt.multi)) return;
+    std::sort(c.blindCands.begin(), c.blindCands.end(), [](const BlindCand& a, const BlindCand& b) { return a.r2 > b.r2; });
+    for (BlindCand& bc : c.blindCands) {
+        if (c.blindSolves <= 0) break;
+        if (bc.tried) continue;
+        float cx = 0, cy = 0;
+        for (int i = 0; i < 4; i++) { cx += 0.25f * bc.q[2 * i]; cy += 0.25f * bc.q[2 * i + 1]; }
+        bool skip = false;
+        for (const Result& r : results) skip |= insideQuad(r.corners, cx, cy);
+        // another reading of the same symbol (version, rotation) that the probe explains clearly worse
+        for (const BlindCand& o : c.blindCands) skip |= o.tried && insideQuad(o.q, cx, cy) && o.r2 > bc.r2 + 0.03f;
+        if (skip) continue;
+        Result r;
+        if (!solveBlindCand(c, bc, r)) continue;
+        bool dup = false;
+        for (const Result& o : results) dup |= sameSymbol(o, r);
+        if (!dup) results.push_back(std::move(r));
+        if (!c.opt.multi) return;
+    }
+}
 
 // Try one version hypothesis for a finder triple. `br` is the predicted image
 // position of module (N-3.5, N-3.5). `hint` receives a version decoded from the
@@ -1062,7 +2336,8 @@ bool tryVersion(Ctx& c, P2 tl, P2 tr, P2 bl, P2 br, int ver, bool directOnly, Re
     c.tried.push_back({tl, tr, bl, br, ver});
 
     float score = refineQuad(im, q, N, tp, msPx);
-    TRACE("  v%d refine score %.3f ms %.2f\n", ver, score, msPx);
+    TRACE("  v%d refine score %.3f ms %.2f quad %.2f %.2f %.2f %.2f %.2f %.2f %.2f %.2f\n", ver, score, msPx, q[0], q[1],
+          q[2], q[3], q[4], q[5], q[6], q[7]);
     if (score < 0.25f) return false;
     if (!quadToHomog(q, N, H)) return false;
     const Mesh* useMesh = (ver >= 7 && buildMesh(im, H, vi, mesh)) ? &mesh : nullptr;
@@ -1089,6 +2364,17 @@ bool tryVersion(Ctx& c, P2 tl, P2 tr, P2 bl, P2 br, int ver, bool directOnly, Re
         if (cal.sigma > 0.4f && decodeDeblur(zcal, vi, cal.sigma, c.opt.effort >= 2 ? 3 : 2, res))
             return finish("deblurred");
     }
+    // Tiny modules: resampling the grid loses too much; decode from the pixels.
+    if (msPx < 1.75f && c.opt.effort >= 1) {
+        float qt[8];
+        memcpy(qt, q, sizeof(q));
+        if (decodeTiny(c, qt, vi, res)) {
+            memcpy(q, qt, sizeof(q));
+            return finish("pixel model");
+        }
+    }
+    // heavy defocus / motion blur: remember the hypothesis for the blind stage
+    if (c.opt.effort >= 1 && score > 0.4f) addBlindCand(c, vi, q, msPx);
     if (c.collect && score > 0.35f) {
         Collected col;
         col.version = ver;
@@ -1141,7 +2427,7 @@ const FitEntry& finderFit(Ctx& c, const std::vector<Finder>& fs, std::vector<Fit
         e.score = -1;
         for (int k = 0; k < 4; k++) {
             FitEntry t = start(scales[k]);
-            t.score = fitFinder(c.im, t.c, t.au, t.av, true);
+            t.score = fitFinder(c.im, t.c, t.au, t.av, true, false);
             if (t.score > e.score) e = t;
             if (e.score > 0.7f) break;
         }
@@ -1156,6 +2442,31 @@ inline P2 axisAlong(const FitEntry& f, float dx, float dy) {
     if (std::fabs(a.x * dx + a.y * dy) < std::fabs(b.x * dx + b.y * dy)) a = b;
     if (a.x * dx + a.y * dy < 0) a = P2{-a.x, -a.y};
     return a;
+}
+
+// Blind stage for a registered geometry: probe the versions around the
+// estimate that were not probed yet (`skip`) and work on the best explained
+// reading right away when it is convincingly a blurred symbol - the search
+// usually ends here. Less convincing ones wait until everything else has been
+// tried (runBlind).
+bool blindGeometry(Ctx& c, P2 tl, P2 tr, P2 bl, P2 br, int vEst, const int* skip, int nskip, int stamp0, Result& res) {
+    for (int d = -1; d <= 1; d++) {
+        const int ver = vEst + d;
+        bool seen = ver < 1 || ver > 40;
+        for (int k = 0; k < nskip; k++) seen |= skip[k] == ver;
+        if (seen) continue;
+        const int N = ver * 4 + 17;
+        float q[8];
+        const P2 mp[4] = {{3.5f, 3.5f}, {N - 3.5f, 3.5f}, {3.5f, N - 3.5f}, {N - 3.5f, N - 3.5f}};
+        const P2 ip[4] = {tl, tr, bl, br};
+        if (!quadFromPoints(mp, ip, N, q)) continue;
+        float msPx = 0.5f * (std::hypot(tr.x - tl.x, tr.y - tl.y) + std::hypot(bl.x - tl.x, bl.y - tl.y)) / (N - 7);
+        addBlindCand(c, versionInfo(ver), q, msPx);
+    }
+    BlindCand* best = nullptr;
+    for (BlindCand& bc : c.blindCands)
+        if (bc.stamp > stamp0 && !bc.tried && (!best || bc.r2 > best->r2)) best = &bc;
+    return best && best->r2 >= 0.9f && c.blindSolves > 0 && solveBlindCand(c, *best, res);
 }
 
 // Decode attempts for a registered geometry: finder centres tl/tr/bl, the
@@ -1187,6 +2498,7 @@ bool tryGeometry(Ctx& c, P2 tl, P2 tr, P2 bl, P2 br, int vEst, float minTiming, 
         for (int j = i; j > 0 && vc[j].score > vc[j - 1].score; j--) std::swap(vc[j], vc[j - 1]);
     int maxTry = c.opt.effort == 0 ? 1 : (c.opt.effort == 1 ? 2 : 3);
     int tried[8], nt = 0, hint = 0;
+    const int blindSeen0 = c.blindSeen;
     for (int i = 0; i < nv && i < maxTry; i++) {
         tried[nt++] = vc[i].ver;
         if (tryVersion(c, tl, tr, bl, br, vc[i].ver, false, res, hint)) return true;
@@ -1200,6 +2512,10 @@ bool tryGeometry(Ctx& c, P2 tl, P2 tr, P2 bl, P2 br, int vEst, float minTiming, 
             }
         }
     }
+    // Heavy blur wipes out the timing patterns, so the ranking above says
+    // nothing about the version: let the blur probe judge the neighbours of
+    // the estimate as well.
+    if (c.blindSeen != blindSeen0) return blindGeometry(c, tl, tr, bl, br, vEst, tried, nt, blindSeen0, res);
     return false;
 }
 
@@ -1238,9 +2554,13 @@ bool tryTriple(Ctx& c, const std::vector<Finder>& fs, std::vector<FitEntry>& fit
         av[i] = axisAlong(f, vx, vy);
         minFit = std::min(minFit, f.score);
     }
+    // Blob triples whose finders correlate poorly with the sharp template may
+    // still be heavily blurred finders: those go to the blur probe only.
+    bool blurOnly = false;
     if (minFit < (blob ? 0.4f : 0.5f)) {
         TRACE(" triple (%.1f,%.1f)(%.1f,%.1f)(%.1f,%.1f) rejected: fit %.2f\n", tl.x, tl.y, tr.x, tr.y, bl.x, bl.y, minFit);
-        return false;
+        if (!blob || minFit < 0.2f || c.opt.effort < 2 || c.blindProbes <= 0 || c.blurOnlyLeft <= 0) return false;
+        blurOnly = true;
     }
     tl = cen[0]; tr = cen[1]; bl = cen[2];
     ux = tr.x - tl.x; uy = tr.y - tl.y; vx = bl.x - tl.x; vy = bl.y - tl.y;
@@ -1265,6 +2585,12 @@ bool tryTriple(Ctx& c, const std::vector<Finder>& fs, std::vector<FitEntry>& fit
     }
     TRACE(" triple (%.1f,%.1f)(%.1f,%.1f)(%.1f,%.1f) ms %.2f fit %.2f nEst %.1f v%d\n", tl.x, tl.y, tr.x, tr.y,
           bl.x, bl.y, 0.5f * (mu + mv), minFit, nEst, vEst);
+    if (blurOnly) {
+        // small symbols with modules of a few pixels only: nothing else is readable at this blur
+        if (vEst > 10 || 0.5f * (mu + mv) < 2.0f) return false;
+        c.blurOnlyLeft--;
+        return blindGeometry(c, tl, tr, bl, br, vEst, nullptr, 0, c.blindSeen, res);
+    }
     if (tryGeometry(c, tl, tr, bl, br, vEst, -2.0f, res)) return true;
     if (c.opt.effort <= 0) return false;
     // Second opinion on the perspective: homography through the outline
@@ -1550,6 +2876,14 @@ bool scanAt(Ctx& c, const Img& det, float scale, int binMode, std::vector<Result
         qual[i] = quality(fs[i]);
         fs[i].x *= inv; fs[i].y *= inv; fs[i].ms *= inv;
     }
+    // Small candidates are remembered across passes: at about one pixel per
+    // module every binarization shows a different subset of the finders.
+    if (c.opt.effort >= 1)
+        for (size_t i = 0; i < fs.size() && c.tinyPool.size() < 256; i++)
+            if (fs[i].ms < 2.2f) {
+                c.tinyPool.push_back(fs[i]);
+                c.tinyPool.back().count = std::max(1, (int)std::lround(fs[i].count * inv));
+            }
     std::vector<FitEntry> fits;
     if (binMode < 0) {
         // Blob candidates: keep the few that resemble a (blurred) finder at
@@ -1714,6 +3048,314 @@ void runMicro(Ctx& c, std::vector<Result>& results) {
     }
 }
 
+// Correlation of the matched finder template tv (softFinder) with the image
+// in the frame (c, au, av), without any optimisation.
+float softFinderScore(const Img& im, P2 c, P2 au, P2 av, const float* tv) {
+    double sw = 0, sv = 0, svv = 0, st = 0, stt = 0, stv = 0;
+    for (int i = 0; i < 81; i++) {
+        const int dx = i % 9 - 4, dy = i / 9 - 4;
+        const float v = 255.0f - bil(im, c.x + dx * au.x + dy * av.x, c.y + dx * au.y + dy * av.y);
+        const float w = std::max(std::abs(dx), std::abs(dy)) == 4 ? 0.5f : 1.0f, t = tv[i];
+        sw += w; sv += w * v; svv += w * v * v; st += w * t; stt += w * t * t; stv += w * t * v;
+    }
+    const double mv = sv / sw, mt = st / sw;
+    const double vv = svv / sw - mv * mv, vt = stt / sw - mt * mt;
+    if (vv < 4.0) return 0.0f;
+    return (float)((stv / sw - mv * mt) / std::sqrt(vv * vt));
+}
+
+inline bool inQuad(const float* q, float x, float y) {
+    bool pos = false, neg = false;
+    for (int i = 0; i < 4; i++) {
+        int j = (i + 1) & 3;
+        float cr = (q[2 * j] - q[2 * i]) * (y - q[2 * i + 1]) - (q[2 * j + 1] - q[2 * i + 1]) * (x - q[2 * i]);
+        if (cr > 0) pos = true; else neg = true;
+    }
+    return !(pos && neg);
+}
+
+// Last resort of the tiny pass. A symbol that lies along the pixel grid at
+// one pixel per module, half a pixel out of phase, shows its finders as grey
+// squares with a dark dot: no run pattern and no blob at the scales of the
+// blob detector. The small candidates of such a frame still gather on the
+// symbol (accidental run patterns in the data area), so the densest group of
+// them marks a region of interest; in it every dark 3x3 core in a lighter
+// 9x9 surround becomes a candidate for the matched-template fit.
+void tinyCores(Ctx& c) {
+    const Img& im = c.im;
+    const std::vector<Finder>& pool = c.tinyPool;
+    if (pool.empty()) return;
+    size_t best = 0;
+    int bestN = -1;
+    for (size_t i = 0; i < pool.size(); i++) {
+        int n = 0;
+        for (const Finder& g : pool) n += std::fabs(g.x - pool[i].x) < 24 && std::fabs(g.y - pool[i].y) < 24;
+        if (n > bestN) { bestN = n; best = i; }
+    }
+    float cx = 0, cy = 0;
+    int n = 0;
+    for (const Finder& g : pool)
+        if (std::fabs(g.x - pool[best].x) < 24 && std::fabs(g.y - pool[best].y) < 24) { cx += g.x; cy += g.y; n++; }
+    cx /= n; cy /= n;
+    const int R = 44;
+    const int x0 = std::max(4, (int)cx - R), x1 = std::min(im.w - 5, (int)cx + R);
+    const int y0 = std::max(4, (int)cy - R), y1 = std::min(im.h - 5, (int)cy + R);
+    const int w = x1 - x0 + 1, h = y1 - y0 + 1;
+    if (w < 16 || h < 16) return;
+    // surround mean minus core mean, from horizontal 3- and 9-sums
+    std::vector<int> h3((size_t)w * (h + 8)), h9((size_t)w * (h + 8));
+    int lo = 255, hi = 0;
+    for (int y = y0 - 4; y <= y1 + 4; y++) {
+        const uint8_t* p = im.d + (size_t)y * im.stride;
+        int* a3 = h3.data() + (size_t)(y - y0 + 4) * w;
+        int* a9 = h9.data() + (size_t)(y - y0 + 4) * w;
+        for (int x = x0; x <= x1; x++) {
+            int s3 = p[x - 1] + p[x] + p[x + 1];
+            a3[x - x0] = s3;
+            a9[x - x0] = s3 + p[x - 4] + p[x - 3] + p[x - 2] + p[x + 2] + p[x + 3] + p[x + 4];
+            lo = std::min(lo, (int)p[x]); hi = std::max(hi, (int)p[x]);
+        }
+    }
+    std::vector<float> resp((size_t)w * h);
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++) {
+            int c3 = 0, c9 = 0;
+            for (int k = 3; k <= 5; k++) c3 += h3[(size_t)(y + k) * w + x];
+            for (int k = 0; k <= 8; k++) c9 += h9[(size_t)(y + k) * w + x];
+            resp[(size_t)y * w + x] = (c9 - c3) / 72.0f - c3 / 9.0f;
+        }
+    struct Peak { float r; int x, y; };
+    std::vector<Peak> peaks;
+    const float thr = 0.2f * (hi - lo);
+    for (int y = 2; y < h - 2; y++)
+        for (int x = 2; x < w - 2; x++) {
+            const float r = resp[(size_t)y * w + x];
+            if (r < thr) continue;
+            bool isMax = true;
+            for (int j = -2; j <= 2 && isMax; j++)
+                for (int i = -2; i <= 2; i++)
+                    if (resp[(size_t)(y + j) * w + x + i] > r) { isMax = false; break; }
+            if (isMax) peaks.push_back(Peak{r, x, y});
+        }
+    std::sort(peaks.begin(), peaks.end(), [](const Peak& a, const Peak& b) { return a.r > b.r; });
+    if (peaks.size() > 12) peaks.resize(12);
+    for (const Peak& pk : peaks) c.tinyPool.push_back(Finder{x0 + pk.x + 0.5f, y0 + pk.y + 0.5f, 1.0f, 1});
+    TRACE("tiny: %zu dark cores around (%.0f,%.0f) join the candidates\n", peaks.size(), cx, cy);
+}
+
+// Tiny symbols (about 1 to 1.7 pixels per module). The run-length detector
+// rarely sees all three finders of such a symbol in one binarization, but
+// over the passes most of them turn up at least once. This pass
+//  1. fits every pooled small candidate with the matched template, which
+//     tells true finders from accidental run patterns far better than the
+//     binary template does at this size,
+//  2. looks for the missing finders along the module axes of the fitted ones
+//     (a symbol's finders lie on those axes at equal distance), by template
+//     matching in the grey image, and
+//  3. sends finder triples through the normal registration and decoding.
+// It keeps its state between calls, so calling it again only handles what
+// later passes added. Returns true if scanning can stop.
+bool runTiny(Ctx& c, std::vector<Result>& results, bool last = false) {
+    if (last && results.empty() && c.tinyF.empty()) tinyCores(c);
+    if (c.tinyPool.size() == c.tinySeen) return false;
+    const Img& im = c.im;
+    std::vector<Finder>& fs = c.tinyF;
+    std::vector<FitEntry>& fits = c.tinyFits;
+    auto t0 = std::chrono::steady_clock::now();
+    auto moduleSize = [](const FitEntry& e) { return 0.5f * (std::hypot(e.au.x, e.au.y) + std::hypot(e.av.x, e.av.y)); };
+    auto known = [&](P2 p, float tol) {
+        for (const FitEntry& e : fits)
+            if (std::hypot(e.c.x - p.x, e.c.y - p.y) < tol) return true;
+        return false;
+    };
+    auto decoded = [&](P2 p) {
+        for (const Result& r : results)
+            if (inQuad(r.corners, p.x, p.y)) return true;
+        return false;
+    };
+    // take a fitted frame into the list unless it is poor, implausible or already there
+    auto accept = [&](FitEntry e, int count) {
+        const float lu = std::hypot(e.au.x, e.au.y), lv = std::hypot(e.av.x, e.av.y), ms = 0.5f * (lu + lv);
+        if (e.score < 0.6f || ms < 0.7f || ms >= 2.0f) return false;
+        const float cosang = std::fabs(e.au.x * e.av.x + e.au.y * e.av.y) / (lu * lv);
+        if (std::min(lu, lv) < 0.6f * std::max(lu, lv) || cosang > 0.5f) return false;
+        if (known(e.c, 1.5f * ms) || decoded(e.c)) return false;
+        e.finder = (int)fs.size();
+        e.bin = 0;
+        // Finder.ms is the run length along the image axes (see tryTriple)
+        const float dir = std::max(std::fabs(e.au.x), std::fabs(e.au.y)) / lu;
+        fs.push_back(Finder{e.c.x, e.c.y, ms / dir, count});
+        fits.push_back(e);
+        return true;
+    };
+
+    // 1. new pool entries, the best supported first
+    std::vector<int> order;
+    for (size_t i = c.tinySeen; i < c.tinyPool.size(); i++) order.push_back((int)i);
+    c.tinySeen = c.tinyPool.size();
+    std::sort(order.begin(), order.end(), [&](int a, int b) { return c.tinyPool[a].count > c.tinyPool[b].count; });
+    int nfit = 0;
+    for (int id : order) {
+        const Finder& f = c.tinyPool[id];
+        if (known(P2{f.x, f.y}, 1.5f * f.ms) || decoded(P2{f.x, f.y})) continue;
+        if (nfit++ >= 16) break;
+        // A fit from the detected position first. If that is not convincing,
+        // the position may be off by more than the fit can make up for (a
+        // single scan line, or a blob peak, which leans towards the quiet
+        // zone) or the orientation may be the problem: look at the template
+        // response on a small grid of positions, orientations and sizes and
+        // fit again from the best of them.
+        auto fitFrom = [&](P2 pos, float ang, float ms) {
+            const float dx = std::cos(ang), dy = std::sin(ang);
+            FitEntry t;
+            t.finder = 0; t.bin = 0;
+            t.c = pos;
+            t.au = P2{dx * ms, dy * ms};
+            t.av = P2{-t.au.y, t.au.x};
+            t.score = fitFinder(im, t.c, t.au, t.av);
+            return t;
+        };
+        FitEntry best = fitFrom(P2{f.x, f.y}, 0.0f, f.ms);
+        if (best.score < 0.8f) {
+            float gs = 0.45f, ga = 0, gm = 0;
+            P2 gp{0, 0};
+            for (int k = 0; k < 2; k++) {
+                const float ms = k == 0 ? 1.0f : 1.35f;
+                const float* tv = softFinder(ms);
+                for (int o = 0; o < 3; o++) {
+                    const float ang = o * 0.5235988f, dx = std::cos(ang) * ms, dy = std::sin(ang) * ms;
+                    for (int j = -2; j <= 2; j++)
+                        for (int i = -2; i <= 2; i++) {
+                            const P2 pos{f.x + i, f.y + j};
+                            if (pos.x < 6 || pos.y < 6 || pos.x >= im.w - 6 || pos.y >= im.h - 6) continue;
+                            const float sc = softFinderScore(im, pos, P2{dx, dy}, P2{-dy, dx}, tv);
+                            if (sc > gs) { gs = sc; gp = pos; ga = ang; gm = ms; }
+                        }
+                }
+            }
+            if (gm > 0) {
+                const FitEntry t = fitFrom(gp, ga, gm);
+                if (t.score > best.score) best = t;
+            }
+        }
+        accept(best, f.count);
+    }
+    TRACE("tiny: %zu pooled candidates, %zu fitted finders (%.2f ms)\n", c.tinyPool.size(), fs.size(),
+          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+    if (c.trace)
+        for (const FitEntry& e : fits) TRACE("   tiny finder (%.1f,%.1f) ms %.2f fit %.2f\n", e.c.x, e.c.y, moduleSize(e), e.score);
+
+    // The pass has a work budget of its own, so that the passes after it find
+    // theirs untouched: half the usual budget per round of triples (a round
+    // of poor triples must not starve the one after the seeded search), and
+    // the usual budget in total.
+    const int savedBudget = c.heavyBudget;
+    if (c.tinyBudget < 0) c.tinyBudget = c.heavyBudgetInit;
+    bool stop = false;
+    // 3. triples that contain a finder which was not there the last time
+    auto triples = [&]() {
+        if (fs.size() < 3 || fs.size() == c.tinyTried) return;
+        std::vector<float> qual(fs.size());
+        std::vector<char> used(fs.size(), 0);
+        for (size_t i = 0; i < fs.size(); i++) {
+            qual[i] = std::min(1.0f, fits[i].score);
+            used[i] = decoded(fits[i].c);
+        }
+        std::vector<Triple> tr;
+        buildTriples(fs, qual, used, false, 60, tr);
+        const int grant = std::min(c.tinyBudget, std::max(2, c.heavyBudgetInit / 2));
+        c.heavyBudget = grant;
+        int tries = 0;
+        for (const Triple& t : tr) {
+            if (used[t.a] || used[t.b] || used[t.c]) continue;
+            if ((size_t)std::max(t.a, std::max(t.b, t.c)) < c.tinyTried) continue;  // tried before
+            if (tries++ >= 16) break;
+            Result r;
+            if (!tryTriple(c, fs, fits, t.a, t.b, t.c, false, r)) continue;
+            bool dup = false;
+            for (const Result& o : results) dup |= sameSymbol(o, r);
+            for (size_t i = 0; i < fs.size(); i++)
+                if (inQuad(r.corners, fs[i].x, fs[i].y)) used[i] = 1;
+            used[t.a] = used[t.b] = used[t.c] = 1;
+            if (!dup) results.push_back(std::move(r));
+            if (!c.opt.multi) { stop = true; break; }
+            c.heavyBudget = grant;  // every further symbol gets a fresh budget
+            c.tinyBudget = c.heavyBudgetInit;
+        }
+        c.tinyBudget -= grant - std::max(0, c.heavyBudget);
+        c.tinyTried = fs.size();
+    };
+    triples();
+
+    // 2. seeded search: the strongest finders look for their partners. The
+    // frame of a seed gives the module size well but the orientation only to
+    // some ten degrees (a blurred 7-pixel square is nearly round), so the
+    // whole ring of possible partner positions is searched.
+    int seeds = 0;
+    while (!stop && c.tinySearched < fs.size() && c.tinySeeds < 6) {
+        const FitEntry s = fits[c.tinySearched++];
+        if (s.score < 0.7f || decoded(s.c)) continue;
+        c.tinySeeds++;
+        seeds++;
+        const float ms = moduleSize(s);
+        const float* tv = softFinder(ms);
+        // grey levels of the seed, for a cheap test before the template is evaluated
+        float lo = 255, hi = 0;
+        for (int dy = -4; dy <= 4; dy++)
+            for (int dx = -4; dx <= 4; dx++) {
+                float v = bil(im, s.c.x + dx * s.au.x + dy * s.av.x, s.c.y + dx * s.au.y + dy * s.av.y);
+                lo = std::min(lo, v); hi = std::max(hi, v);
+            }
+        const float dark = lo + 0.5f * (hi - lo), ring = 0.18f * (hi - lo);
+        struct Peak { float sc; P2 p; };
+        enum { NPK = 6 };
+        Peak pk[NPK];
+        for (int k = 0; k < NPK; k++) pk[k] = Peak{0, P2{0, 0}};
+        // finder centres of versions 1 to 11 are 14 to 54 modules apart
+        const float rmin = 12.0f, rmax = 57.0f, margin = 4 * ms;
+        for (float j = -rmax; j <= rmax; j += 0.5f)
+            for (float i = -rmax; i <= rmax; i += 0.5f) {
+                const float r2 = i * i + j * j;
+                if (r2 < rmin * rmin || r2 > rmax * rmax) continue;
+                const P2 p{s.c.x + i * s.au.x + j * s.av.x, s.c.y + i * s.au.y + j * s.av.y};
+                if (p.x < margin || p.y < margin || p.x >= im.w - margin || p.y >= im.h - margin) continue;
+                // dark core, lighter ring two modules out
+                const float cv = bil(im, p.x, p.y);
+                if (cv > dark) continue;
+                const float rv = 0.25f * (bil(im, p.x + 2 * s.au.x, p.y + 2 * s.au.y) + bil(im, p.x - 2 * s.au.x, p.y - 2 * s.au.y) +
+                                          bil(im, p.x + 2 * s.av.x, p.y + 2 * s.av.y) + bil(im, p.x - 2 * s.av.x, p.y - 2 * s.av.y));
+                if (rv < cv + ring) continue;
+                const float sc = softFinderScore(im, p, s.au, s.av, tv);
+                if (sc < 0.45f) continue;
+                // keep the best responses that are at least three modules apart
+                int near = -1, weakest = 0;
+                for (int k = 0; k < NPK; k++) {
+                    if (pk[k].sc > 0 && std::hypot(pk[k].p.x - p.x, pk[k].p.y - p.y) < 3 * ms) near = k;
+                    if (pk[k].sc < pk[weakest].sc) weakest = k;
+                }
+                if (near >= 0) { if (sc > pk[near].sc) pk[near] = Peak{sc, p}; }
+                else if (sc > pk[weakest].sc) pk[weakest] = Peak{sc, p};
+            }
+        const size_t before = fs.size();
+        for (int k = 0; k < NPK && fs.size() < 24; k++) {
+            if (pk[k].sc <= 0 || known(pk[k].p, 1.5f * ms)) continue;
+            FitEntry t;
+            t.finder = 0; t.bin = 0;
+            t.c = pk[k].p; t.au = s.au; t.av = s.av;
+            t.score = fitFinder(im, t.c, t.au, t.av, true);
+            const float tm = moduleSize(t);
+            if (tm > 1.35f * ms || ms > 1.35f * tm) continue;
+            if (accept(t, 1))
+                TRACE("   seed (%.1f,%.1f): partner (%.1f,%.1f) ms %.2f fit %.2f\n", s.c.x, s.c.y, t.c.x, t.c.y, tm, t.score);
+        }
+        if (fs.size() > before) triples();
+    }
+    TRACE("tiny: done, %zu finders, %d seeds (%.2f ms)\n", fs.size(), seeds,
+          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+    c.heavyBudget = savedBudget;
+    return stop;
+}
+
 void scanCore(const Img& im, const Options& opt, std::vector<Result>& results,
               std::vector<Collected>* collect, bool pass1Only) {
     results.clear();
@@ -1723,12 +3365,21 @@ void scanCore(const Img& im, const Options& opt, std::vector<Result>& results,
     c.opt = opt;
     c.collect = collect;
     c.heavyBudget = c.heavyBudgetInit = opt.effort >= 2 ? 14 : (opt.effort == 1 ? 6 : 2);
+    c.blindProbes = opt.effort >= 2 ? 14 : (opt.effort == 1 ? 5 : 0);
+    c.blurOnlyLeft = 6;
+    c.blindSolves = opt.effort >= 2 ? 3 : 1;
     c.trace = getenv("FQR_TRACE") != nullptr;
     c.allowPairs = true;
     if (pass1Only && opt.effort == 0) {  // negative image in fast mode: plain attempts only
         c.heavyBudget = c.heavyBudgetInit = 0;
         c.allowPairs = false;
     }
+    // Blind deblurring runs when the search below is through, whichever way it ends.
+    struct BlindAtExit {
+        Ctx& c;
+        std::vector<Result>& r;
+        ~BlindAtExit() { runBlind(c, r); }
+    } blindAtExit{c, results};
 
     // Image pyramid. Detection runs on reduced copies (cheap, less noise,
     // handles very large modules); decoding always samples the original pixels.
@@ -1789,6 +3440,8 @@ void scanCore(const Img& im, const Options& opt, std::vector<Result>& results,
         if (scanAt(c, lv[k], 1.0f / (1 << k), 0, results)) return;
     }
     runMicro(c, results);
+    // tiny modules: the small candidates of this pass (also on the negative image)
+    if (opt.effort >= 1 && (!done() || opt.multi) && runTiny(c, results)) return;
     if (pass1Only) return;
     // Light-on-dark symbols: one plain detection pass on the negative image.
     if (opt.tryInvert && !done()) {
@@ -1819,6 +3472,7 @@ void scanCore(const Img& im, const Options& opt, std::vector<Result>& results,
     if (pixels(b) <= 1.2e6) {  // tiny modules: detect on an enlarged copy
         upscale(lv[b], 2, up);
         if (scanAt(c, up.img(), 2.0f * bs, 0, results) || done()) return;
+        if (runTiny(c, results) || done()) return;
         runMicro(c, results);
         if (done()) return;
     }
@@ -1837,6 +3491,7 @@ void scanCore(const Img& im, const Options& opt, std::vector<Result>& results,
         upscale(lv[b], 3, up);
         if (scanAt(c, up.img(), 3.0f * bs, 0, results)) return;
     }
+    if (runTiny(c, results, true)) return;  // candidates of the later passes
     runMicro(c, results);
 }
 
