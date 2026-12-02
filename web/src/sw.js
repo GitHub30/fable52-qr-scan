@@ -6,9 +6,20 @@
 const VERSION = "__VERSION__";
 const CACHE = "fqr-scan-" + VERSION;
 const SHELL = __SHELL__;
+const DECODER = __DECODER__;      // [files of the SIMD build, files of the fallback build]
+
+function hasSimd() {
+  try {
+    return WebAssembly.validate(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 96, 0, 1, 123, 3, 2, 1, 0, 10,
+      10, 1, 8, 0, 65, 0, 253, 15, 253, 98, 11]));
+  } catch (e) {
+    return false;
+  }
+}
 
 self.addEventListener("install", (event) => {
-  event.waitUntil(caches.open(CACHE).then((cache) => cache.addAll(SHELL)));
+  // the decoder build that this browser will use is cached with the shell
+  event.waitUntil(caches.open(CACHE).then((cache) => cache.addAll(SHELL.concat(DECODER[hasSimd() ? 0 : 1]))));
 });
 
 self.addEventListener("activate", (event) => {
@@ -40,8 +51,10 @@ self.addEventListener("fetch", (event) => {
       return res;
     } catch (err) {
       if (req.mode === "navigate") {
-        const home = await cache.match(self.registration.scope);
-        if (home) return home;
+        // offline: ".../en/index.html" is the cached ".../en/"; anything else falls back to the start page
+        const dir = url.href.replace(/[?#].*$/, "").replace(/index\.html$/, "");
+        const page = (await cache.match(dir)) || (await cache.match(self.registration.scope));
+        if (page) return page;
       }
       throw err;
     }

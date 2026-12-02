@@ -162,11 +162,21 @@ self.onmessage = async (ev) => {
       const gp = toGray(rgba, w, h);
       let results;
       if (m.type === "frame") {
-        results = collect(M._fqr_mf_feed(mf, gp, w, h, w));
-        // every now and then a frame gets the full search (blur, low contrast, shadows)
-        if (!results.length && m.deep) results = collect(M._fqr_scan(gp, w, h, w, 2, 0));
+        // Camera: frames go through the multi-frame scanner. Every now and then the page sends a
+        // "deep" frame instead (the middle of the picture at full resolution), which gets the full search.
+        results = m.deep ? collect(M._fqr_scan(gp, w, h, w, 2, 0)) : collect(M._fqr_mf_feed(mf, gp, w, h, w));
+      } else if (m.quick) {
+        results = collect(M._fqr_scan(gp, w, h, w, 2, 1));   // a tile of a large photo: everything, all symbols
       } else {
-        results = collect(M._fqr_scan(gp, w, h, w, 2, 1));   // still image: everything, all symbols
+        // Still image: all dark-on-light symbols, then all light-on-dark ones on the negative
+        // (the decoder itself only looks for the latter when it found none of the former).
+        results = collect(M._fqr_scan(gp, w, h, w, 2, 1 | 2));
+        const px = M.HEAPU8.subarray(gp, gp + w * h);
+        for (let i = 0; i < px.length; i++) px[i] = 255 - px[i];
+        for (const r of collect(M._fqr_scan(gp, w, h, w, 2, 1 | 2))) {
+          r.inverted = true;
+          if (!results.some((x) => x.text === r.text && Math.hypot(x.corners[0] - r.corners[0], x.corners[1] - r.corners[1]) < 8)) results.push(r);
+        }
       }
       self.postMessage({ type: "result", id: m.id, kind: m.type, results, ms: performance.now() - t0, w, h },
         results.map((r) => r.bytes.buffer));

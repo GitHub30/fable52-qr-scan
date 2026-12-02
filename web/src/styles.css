@@ -80,6 +80,19 @@ a { color: var(--accent); text-underline-offset: 3px; }
 .sel:focus-within { outline: 3px solid var(--accent); outline-offset: 2px; }
 .sel select { appearance: none; -webkit-appearance: none; border: 0; background: transparent; color: inherit; font: inherit; font-size: .95rem; height: 46px; padding: 0 2px; max-width: 8.5em; outline: none; cursor: pointer; }
 .sel select option { color: #131a24; background: #ffffff; }
+.menu { position: relative; }
+.menu summary { display: inline-flex; align-items: center; gap: 6px; height: 48px; padding: 0 10px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); color: var(--text); font-size: .95rem; cursor: pointer; list-style: none; user-select: none; -webkit-user-select: none; }
+.menu summary::-webkit-details-marker { display: none; }
+.menu[open] .chev { transform: rotate(180deg); }
+.menu ul { position: absolute; right: 0; top: 54px; z-index: 40; min-width: 11em; margin: 0; padding: 6px; list-style: none; background: var(--surface); border: 1px solid var(--line); border-radius: 14px; box-shadow: var(--shadow); }
+.menu a { display: flex; align-items: center; min-height: 44px; padding: 0 12px; border-radius: 10px; color: var(--text); text-decoration: none; white-space: nowrap; }
+.menu a:hover { background: var(--surface-2); }
+.menu a[aria-current="page"] { font-weight: 700; color: var(--accent); }
+@media (max-width: 400px) {
+  .top { gap: 8px; }
+  .brand span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  .sel select { max-width: 6.5em; }
+}
 
 /* hero */
 main { max-width: 960px; margin: 0 auto; }
@@ -92,6 +105,7 @@ p { margin: 0 0 12px; }
 
 /* scanner */
 .scanner { margin: 6px 0 28px; }
+.scanner:focus { outline: none; }
 .stage { position: relative; overflow: hidden; background: #05080c; color: #f2f5f9; border-radius: var(--radius); box-shadow: var(--shadow); aspect-ratio: 4 / 3; max-height: min(72vh, 620px); width: 100%; display: grid; place-items: center; }
 @media (max-width: 640px) { .stage { aspect-ratio: 3 / 4; max-height: 70vh; } }
 .stage video, .stage canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
@@ -118,6 +132,13 @@ p { margin: 0 0 12px; }
 .zoom { display: flex; align-items: center; gap: 10px; align-self: center; width: min(92%, 420px); padding: 6px 14px; border-radius: 999px; background: rgba(5, 8, 12, .72); color: #fff; font-size: .9rem; }
 .zoom input { flex: 1; min-width: 0; height: 36px; accent-color: #7db8ff; }
 .zoom output { min-width: 3.2em; text-align: right; font-variant-numeric: tabular-nums; }
+/* over the video the accent colour has too little contrast for a focus ring */
+.stage :focus-visible { outline: 3px solid #fff; outline-offset: 2px; box-shadow: 0 0 0 6px rgba(0, 0, 0, .85); }
+@media (max-height: 430px) and (orientation: landscape) {
+  .hint { display: none; }
+  .reticle { width: min(56vh, 300px); }
+  .zoom { align-self: flex-end; width: min(46%, 300px); }
+}
 
 /* immersive camera on phones and in the installed app */
 body.scanning { overflow: hidden; }
@@ -193,4 +214,9 @@ dialog.sheet::backdrop { background: rgba(5, 8, 12, .55); }
 @media (display-mode: fullscreen), (display-mode: standalone) {
   .hero .lead { display: none; }
   .hero { padding-bottom: 4px; }
+}
+@media (forced-colors: active) {
+  dialog.sheet, .toast, .menu ul { border: 1px solid CanvasText; }
+  .icon[aria-pressed="true"] { outline: 3px solid Highlight; outline-offset: -3px; }
+  .steps li::before { border: 1px solid CanvasText; }
 }

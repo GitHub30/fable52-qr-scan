@@ -4,11 +4,11 @@ fqr Scan ({{site}}) is a web app that scans QR codes with the camera of a phone,
 
 ## What it does
 
-1. The person presses "Start camera" and allows camera access. The video is shown full screen on phones.
-2. Frames of the video are scaled to at most 1024 pixels on the long side and handed to a Web Worker.
-3. The worker runs fqr, a QR code decoder written in C++17 and compiled to WebAssembly (a SIMD build, with a fallback for browsers without WebAssembly SIMD). Frames go through fqr's multi-frame scanner, which combines successive frames when a single frame cannot be read; every eighth frame without a result gets the full, slower search.
+1. The person presses "Start camera" and allows camera access. On phones the video fills the screen.
+2. Frames of the video are scaled to at most 1024 pixels on the long side (800 or 640 pixels on devices where a frame takes too long) and handed to a Web Worker.
+3. The worker runs fqr, a QR code decoder written in C++17 and compiled to WebAssembly (a SIMD build, with a fallback for browsers without WebAssembly SIMD). Frames go through fqr's multi-frame scanner, which combines successive frames when a single frame cannot be read. Every eighth frame without a result gets the full, slower search instead, on the middle of the picture at the camera's own resolution, which is what reads very small codes.
 4. When a code is read, its outline is drawn on the video and a sheet shows the content, its type (link, text, Wi-Fi, contact, email, phone number, SMS, location, calendar event) and buttons to copy, share or open it.
-5. Images can also be chosen from files, dropped onto the scanner or pasted from the clipboard; all codes found in an image are listed.
+5. Images can also be chosen from files, dropped onto the scanner or pasted from the clipboard. Dark-on-light and light-on-dark codes found in an image are all listed. Images above 4 megapixels are reduced for the first look; if nothing is found they are searched again in overlapping tiles at full resolution.
 
 ## Supported codes
 
@@ -20,15 +20,15 @@ fqr Scan ({{site}}) is a web app that scans QR codes with the camera of a phone,
 
 ## Privacy and safety
 
-- No image, video frame or scan result leaves the device. The site has no backend, no analytics, no advertising and no third-party scripts. Its Content-Security-Policy only allows connections to its own origin.
-- Scan history (up to 50 entries) is stored in the browser's localStorage. It can be switched off in the settings and deleted at any time.
+- No image, video frame or scan result leaves the device. The site has no backend, no analytics, no advertising and no third-party scripts. The page's Content-Security-Policy limits the page to its own origin; the worker that receives the image data contains no network code (it can be read in js/worker.js).
+- Scan history (up to 50 entries) is stored in the browser's localStorage. Wi-Fi passwords are left out of it. It can be switched off in the settings and deleted at any time. localStorage belongs to the origin, so other pages hosted under the same host name could read it.
 - The camera is released when the page goes to the background.
-- A QR code can contain any link. The app never opens links by itself. For http and https links it shows the destination domain before the person opens it; internationalised domain names are shown in their ASCII (punycode) form so that look-alike characters are visible. Links with other schemes, such as javascript:, data: or app deep links, are shown as text and cannot be opened from the app.
+- A QR code can contain any link. The app never opens anything by itself. For http and https links it shows the destination domain before the person opens it; internationalised domain names are shown in their ASCII (punycode) form so that look-alike characters are visible, and links with a user name in front of the host are not offered for opening. Phone, SMS, email and location codes show their fields and an "Open in app" button. Links with any other scheme, such as javascript:, data:, file: or app deep links, are shown as text and cannot be opened from the app.
 
 ## Offline use and installation
 
 - A service worker caches the app shell and the decoder, so the scanner works without a network connection after the first visit.
-- The web app manifest requests full-screen display. On Android and desktop Chrome/Edge the app offers an "Install app" button; on iOS it can be added to the home screen from the share menu.
+- The web app manifest requests full-screen display, which Android honours; on iOS and on desktop the installed app runs in its own window without the browser frame. On Android and desktop Chrome/Edge the app offers an "Install app" button; on iOS it can be added to the home screen from the share menu.
 
 ## Languages
 
@@ -36,15 +36,20 @@ Japanese ({{site}}), English ({{site}}en/), Simplified Chinese ({{site}}zh/), Ko
 
 ## The fqr decoder
 
-fqr is an open-source, dependency-free QR code decoder ({{repo}}). It was built to read symbols that are tiny (about one pixel per module), out of focus or motion-blurred, noisy, low in contrast, crossed by shadows, on curved surfaces or seen at steep angles, and to avoid returning wrong content.
+fqr is an open-source, dependency-free QR code decoder ({{repo}}). It was built to read symbols that are tiny (about one pixel per module in the image it is given), out of focus or motion-blurred, noisy, low in contrast, crossed by shadows, on curved surfaces or seen at steep angles, and to avoid returning wrong content.
 
-Measurements published in the repository (native build, default settings; see docs/BENCHMARK.md for the conditions and caveats):
+Measurements published in the repository (native build at full effort; see docs/BENCHMARK.md, in Japanese, for the conditions and caveats):
 
-- BoofCV benchmark of real photographs: 1160 of 1232 labelled symbols read (zxing-cpp with denoising: 1005; OpenCV QRCodeDetectorAruco: 726). The decoder was tuned with these photographs in view, so the margin on unseen photographs is expected to be smaller.
+- BoofCV benchmark of real photographs: 1160 of 1232 labelled symbols read (qrscan at its thorough setting: 1088; zxing-cpp with denoising: 1005; OpenCV QRCodeDetectorAruco: 726). The decoder was tuned with these photographs in view, so the margin on unseen photographs is expected to be smaller, and other decoders are ahead in some categories (for example glare).
 - Synthetic images never used during development: 99% at 1.0 pixel per module, 100% at Gaussian blur of 0.67 module widths, 96% for 40 grey levels crossed by a hard shadow.
 - No wrong payload was returned in any measurement with known ground truth (3,800 synthetic cases, two suites of 2,005 images, 450 multi-frame cases).
 
-The web app runs the decoder at a lower effort level than these measurements for live video (to keep the frame rate up) and at full effort for still images. Its limits: a frame without any code takes tens of milliseconds to search, and very strong defocus (blur radius above about 1.3 module widths) cannot be read.
+These numbers describe the decoder, not the web app. The web app gives the decoder reduced camera frames and a lower effort level for live video to keep the frame rate up, and full effort for still images. Its limits:
+
+- A code at one pixel per module in a full-HD camera picture is only read near the middle of the picture (on the frames that are searched at full resolution).
+- Searching a camera frame of a cluttered scene without a code typically takes 40 to 100 ms in a desktop browser, and 150 to 250 ms for the full search; a picture full of square patterns can take several times longer, and phones are slower. When frames take too long the app scans smaller frames (800 or 640 pixels).
+- Very strong defocus (blur radius above about 1.3 module widths) cannot be read.
+- Micro QR M1 has error detection only, so a damaged M1 code can be misread by any decoder.
 
 ## Frequently asked questions
 
@@ -56,7 +61,7 @@ The web app runs the decoder at a lower effort level than these measurements for
 
 **Which codes are supported?** QR Code (Model 2, versions 1-40) and Micro QR Code (M1-M4). Not 1D barcodes or rMQR.
 
-**What if a code will not scan?** Move closer so the code fills more of the frame, switch on the torch in the dark, or move back and zoom in if the camera cannot focus. For codes on a screen, raise the screen brightness.
+**What if a code will not scan?** Move closer so the code fills more of the frame, switch on the torch (if the device has one) in the dark, or move back and zoom in if the camera cannot focus. For codes on a screen, raise the screen brightness.
 
 **The camera does not start.** Allow the camera for the site in the browser settings. In-app browsers of social media apps often block the camera; open the page in Safari or Chrome.
 

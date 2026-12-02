@@ -167,3 +167,12 @@ export function classify(text) {
   }
   return res;
 }
+
+/**
+ * The text as it is kept in the scan history: a Wi-Fi password is left out
+ * (the history is stored unencrypted in the browser).
+ */
+export function forHistory(text) {
+  if (!/^\s*WIFI:/i.test(text)) return text;
+  return text.replace(/(^\s*WIFI:|;)P:(?:\\.|[^;\\])*;/i, "$1");
+}

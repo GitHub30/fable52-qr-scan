@@ -23,11 +23,12 @@ SITE_PATH = "/" + SITE.split("://", 1)[1].split("/", 1)[1]            # "/fable5
 REPO = "https://github.com/GitHub30/fable52-qr-scan"
 LANGS = ["ja", "en", "zh", "ko", "vi"]
 DEFAULT_LANG = "en"                                                    # hreflang x-default
+SCREENSHOTS = ["screenshot-narrow.png", "screenshot-wide.png"]         # real screenshots (see tests/screenshots.cjs)
 # strings the page script needs at run time
-RUNTIME_KEYS = """status_idle status_loading status_starting status_scanning status_image status_found
+RUNTIME_KEYS = """status_idle status_starting status_scanning status_image status_found
 no_code_in_image err_permission err_notfound err_inuse err_insecure err_unsupported err_engine err_image err_generic
 kind_url kind_text kind_wifi kind_email kind_tel kind_sms kind_geo kind_contact kind_event wifi_ssid wifi_password
-wifi_security copied open_link open_app d_symbol d_ec d_bytes d_frames d_time update_available reload
+wifi_security copied open_link open_app d_symbol d_ec d_bytes d_frames d_time update_available reload f_inverted f_mirrored
 c_name c_org c_tel c_email c_url e_summary e_start e_end e_location m_to m_subject m_body g_lat g_lng""".split()
 
 
@@ -72,22 +73,41 @@ def render(template, values, raw):
     return re.sub(r"\{\{\{(\w+)\}\}\}|\{\{(\w+)\}\}", sub, template)
 
 
+def build_date():
+    """Date of the last change of the app (for sitemap lastmod and dateModified), not of the build."""
+    if os.environ.get("BUILD_DATE"):
+        return os.environ["BUILD_DATE"]
+    try:
+        import subprocess
+        out = subprocess.run(["git", "log", "-1", "--format=%cs", "--", "."], cwd=HERE, capture_output=True, text=True,
+                             timeout=20).stdout.strip()
+        if re.fullmatch(r"\d{4}-\d\d-\d\d", out):
+            return out
+    except Exception:
+        pass
+    return datetime.date.today().isoformat()
+
+
 def jsonld(L, t, url):
     graph = [
         {"@type": "WebSite", "@id": SITE + "#website", "url": SITE, "name": "fqr Scan",
          "inLanguage": [L[x]["html_lang"] for x in LANGS]},
         {"@type": "WebApplication", "@id": url + "#app", "name": t["app_name"], "alternateName": "fqr Scan", "url": url,
          "description": t["description"], "inLanguage": t["html_lang"], "applicationCategory": "UtilitiesApplication",
-         "operatingSystem": "Any", "browserRequirements": "Requires JavaScript, WebAssembly and a camera (getUserMedia).",
+         "operatingSystem": "Any", "dateModified": build_date(),
+         "browserRequirements": "Requires JavaScript and WebAssembly. A camera is optional: images can be scanned instead.",
          "isAccessibleForFree": True, "offers": {"@type": "Offer", "price": "0", "priceCurrency": "USD"},
          "featureList": [f[0] for f in t["features"]], "image": SITE + "assets/og.png",
-         "screenshot": SITE + "assets/og.png", "isPartOf": {"@id": SITE + "#website"}, "sameAs": REPO},
+         "isPartOf": {"@id": SITE + "#website"}, "sameAs": REPO},
         {"@type": "FAQPage", "@id": url + "#faq", "inLanguage": t["html_lang"],
          "mainEntity": [{"@type": "Question", "name": q, "acceptedAnswer": {"@type": "Answer", "text": a}}
                         for q, a in t["faq"]]},
-        {"@type": "HowTo", "@id": url + "#howto", "name": t["h1"], "inLanguage": t["html_lang"],
+        {"@type": "HowTo", "@id": url + "#howto", "name": t["how_title"] + ": " + t["h1"], "inLanguage": t["html_lang"],
          "step": [{"@type": "HowToStep", "position": i + 1, "name": n, "text": d} for i, (n, d) in enumerate(t["how"])]},
     ]
+    shots = [SITE + "assets/" + f for f in SCREENSHOTS if os.path.exists(os.path.join(SRC, "assets", f))]
+    if shots:
+        graph[1]["screenshot"] = shots
     return json_for_script({"@context": "https://schema.org", "@graph": graph})
 
 
@@ -109,6 +129,10 @@ def manifest(t, lang):
         "theme_color": "#0b0f15",
         "categories": ["utilities", "productivity"],
         "prefer_related_applications": False,
+        "screenshots": [
+            {"src": base + "assets/" + f, "sizes": size, "type": "image/png", "form_factor": form, "label": t["h1"]}
+            for f, size, form in (("screenshot-narrow.png", "824x1830", "narrow"), ("screenshot-wide.png", "2560x1600", "wide"))
+            if os.path.exists(os.path.join(SRC, "assets", f))],
         "icons": [
             {"src": base + "assets/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any"},
             {"src": base + "assets/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any"},
@@ -158,16 +182,16 @@ def main():
             "jsonld": jsonld(L, t, url_of[lang]),
             "css": css,
             "theme_js": theme_js,
-            "lang_options": "".join('<option value="%s" lang="%s"%s>%s</option>' % (
-                x, L[x]["html_lang"], " selected" if x == lang else "", esc(L[x]["lang_name"])) for x in LANGS),
+            "lang_menu": "".join('<li><a href="%s%s" hreflang="%s" lang="%s"%s>%s</a></li>' % (
+                base, L[x]["path"], L[x]["html_lang"], L[x]["html_lang"], ' aria-current="page"' if x == lang else "",
+                esc(L[x]["lang_name"])) for x in LANGS),
             "lang_links": "".join('<li><a href="%s%s" hreflang="%s" lang="%s"%s>%s</a></li>' % (
                 base, L[x]["path"], L[x]["html_lang"], L[x]["html_lang"], ' aria-current="page"' if x == lang else "",
                 esc(L[x]["lang_name"])) for x in LANGS),
             "features_html": "".join("<li><h3>%s</h3><p>%s</p></li>" % (esc(a), esc(b)) for a, b in t["features"]),
             "how_html": "".join("<li><h3>%s</h3><p>%s</p></li>" % (esc(a), esc(b)) for a, b in t["how"]),
             "faq_html": "".join("<div><h3>%s</h3><p>%s</p></div>" % (esc(q), esc(a)) for q, a in t["faq"]),
-            "runtime_json": json_for_script(dict({k: t[k] for k in RUNTIME_KEYS},
-                                                 _lang=lang, _paths={x: L[x]["path"] for x in LANGS})),
+            "runtime_json": json_for_script({k: t[k] for k in RUNTIME_KEYS}),
         }
         values = dict({k: v for k, v in t.items() if isinstance(v, str)}, base=base, site=SITE, url=url_of[lang])
         rel = t["path"] + "index.html"
@@ -175,17 +199,18 @@ def main():
         write(t["path"] + "manifest.webmanifest", manifest(t, lang))
         pages.append(t["path"])
 
-    # 404 page of GitHub Pages: a way back in every language
-    en = L["en"]
-    links = "".join('<li><a href="%s%s" lang="%s">%s</a></li>' % (SITE_PATH, L[x]["path"], L[x]["html_lang"],
-                                                                   esc(L[x]["lang_name"])) for x in LANGS)
+    # 404 page of GitHub Pages: a way back, in every language
+    links = "".join('<li lang="%s">%s: <a href="%s%s">%s</a></li>' % (
+        L[x]["html_lang"], esc(L[x]["page_404"]), SITE_PATH, L[x]["path"], esc(L[x]["short_name"] + " (" + L[x]["lang_name"] + ")"))
+        for x in LANGS)
     write("404.html", "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">"
           "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"robots\" content=\"noindex\">"
+          "<meta name=\"color-scheme\" content=\"light dark\">"
           "<title>%s | fqr Scan</title><style>body{font:16px/1.6 system-ui,sans-serif;margin:10vh auto;max-width:32em;"
-          "padding:0 16px;color-scheme:light dark}a{display:inline-block;padding:12px 4px}</style></head><body>"
-          "<h1>%s</h1><ul>%s</ul></body></html>\n" % (esc(en["page_404"]), esc(en["page_404"]), links))
+          "padding:0 16px}a{display:inline-block;padding:12px 4px}</style></head><body>"
+          "<h1>404</h1><ul>%s</ul></body></html>\n" % (esc(L["en"]["page_404"]), links))
 
-    today = os.environ.get("BUILD_DATE") or datetime.date.today().isoformat()
+    today = build_date()
     alt = "".join('    <xhtml:link rel="alternate" hreflang="%s" href="%s"/>\n' % (L[x]["html_lang"], url_of[x]) for x in LANGS) + \
           '    <xhtml:link rel="alternate" hreflang="x-default" href="%s"/>\n' % url_of[DEFAULT_LANG]
     write("sitemap.xml", '<?xml version="1.0" encoding="UTF-8"?>\n'
@@ -202,16 +227,18 @@ def main():
 
     # service worker: files of the app shell and a version from their contents
     shell = ["./"] + [p for p in pages if p] + [p + "manifest.webmanifest" for p in pages] + [
-        "js/app.js", "js/payload.js", "js/worker.js", "wasm/fqr-simd.js", "wasm/fqr-simd.wasm",
-        "assets/icon.svg", "assets/icon-192.png", "assets/icon-512.png"]
+        "js/app.js", "js/payload.js", "js/worker.js", "assets/icon.svg", "assets/icon-192.png", "assets/icon-512.png",
+        "assets/icon-maskable-512.png", "assets/apple-touch-icon.png"]
+    decoder = [["wasm/fqr-simd.js", "wasm/fqr-simd.wasm"], ["wasm/fqr.js", "wasm/fqr.wasm"]]
     h = hashlib.sha256()
-    for rel in sorted(shell):
+    for rel in sorted(shell + decoder[0] + decoder[1]):
         path = os.path.join(OUT, rel if not rel.endswith("/") else rel + "index.html")
         with open(os.path.normpath(path), "rb") as f:
             h.update(rel.encode() + b"\0" + f.read())
     sw = read("sw.js")
     h.update(sw.encode())
-    write("sw.js", sw.replace("__VERSION__", h.hexdigest()[:12]).replace("__SHELL__", json.dumps(shell)))
+    write("sw.js", sw.replace("__VERSION__", h.hexdigest()[:12]).replace("__SHELL__", json.dumps(shell))
+          .replace("__DECODER__", json.dumps(decoder)))
 
     total = sum(os.path.getsize(os.path.join(dp, f)) for dp, _, fs in os.walk(OUT) for f in fs)
     print("site built in %s: %d files, %.0f KB, version %s" % (

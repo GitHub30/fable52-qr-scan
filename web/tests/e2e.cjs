@@ -33,14 +33,15 @@ async function withBrowser(video, fakeUi, fn) {
 }
 
 const text = (page, sel) => page.locator(sel).innerText();
-const open = (page, sel) => page.locator(sel + "[open]").waitFor({ timeout: 20000 });
+const open = (page, sel, timeout) => page.locator(sel + "[open]").waitFor({ timeout: timeout || 20000 });
 // (viewport only: full-page capture hangs in headless Chromium when a fake capture file is configured)
 const shot = (page, name) => (SHOTS ? page.screenshot({ path: SHOTS + "/" + name + ".png", timeout: 10000 }).catch(() => {}) : null);
 
 (async () => {
   // ---- camera with a QR code in view
   await withBrowser("camera.y4m", true, async (browser) => {
-    const ctx = await browser.newContext({ viewport: { width: 412, height: 915 }, locale: "ja-JP", permissions: ["camera"] });
+    const ctx = await browser.newContext({ viewport: { width: 412, height: 915 }, locale: "ja-JP",
+      permissions: ["camera", "clipboard-read", "clipboard-write"] });
     const page = await ctx.newPage();
     watch(page, "camera");
     await page.goto(BASE);
@@ -55,6 +56,15 @@ const shot = (page, name) => (SHOTS ? page.screenshot({ path: SHOTS + "/" + name
     check("camera: open button points to the link and cannot reach the opener",
       (await page.getAttribute("#res-open", "href")) === CAMERA_TEXT && (await page.getAttribute("#res-open", "rel")).includes("noopener"));
     check("camera: immersive stage while scanning", await page.evaluate(() => document.body.classList.contains("scanning")));
+    check("camera: the covered page is inert, the status line is not",
+      await page.evaluate(() => document.querySelector("header.top").inert && document.querySelector("footer.foot").inert &&
+        document.querySelector(".under").inert && !document.getElementById("status").inert));
+    await page.click("#res-copy");
+    await page.waitForFunction(() => !document.getElementById("toast").hidden);
+    check("copy: feedback is shown inside the open sheet and announced there",
+      await page.evaluate(() => document.getElementById("toast").parentElement.id === "dlg-result" && !document.getElementById("toast").hidden) &&
+      (await page.evaluate(() => navigator.clipboard.readText())) === CAMERA_TEXT);
+    await page.waitForFunction(() => document.getElementById("res-live").textContent.length > 0);
     await shot(page, "result-ja");
     await page.click("#res-again");
     await shot(page, "camera-ja");
@@ -63,6 +73,17 @@ const shot = (page, name) => (SHOTS ? page.screenshot({ path: SHOTS + "/" + name
     check("camera: same code is not shown again at once, but is after a pause", Date.now() - closedAt > 2500, String(Date.now() - closedAt));
     await page.keyboard.press("Escape");
     await page.waitForFunction(() => !document.getElementById("dlg-result").open);
+    check("keyboard: focus goes to the stop button when a camera result is closed", await page.evaluate(() => document.activeElement.id === "btn-stop"));
+    // an image without a code while the camera covers the page: the message must be visible
+    await page.setInputFiles("#file", FIX + "/nocode.png");
+    await page.waitForFunction(() => !document.getElementById("toast").hidden && document.getElementById("status").dataset.tone === "error", null, { timeout: 30000 });
+    check("camera running: an error is shown on top of the video", (await text(page, "#toast-text")).length > 10);
+    await page.keyboard.press("Escape");
+    check("keyboard: Escape stops the camera and focus returns to the start button",
+      await page.evaluate(() => !document.body.classList.contains("scanning") && document.activeElement.id === "btn-start" && !document.querySelector("header.top").inert));
+    await page.click("#btn-start");
+    await page.waitForFunction(() => document.body.classList.contains("scanning") && document.activeElement.id === "btn-stop");
+    check("keyboard: focus moves to the stop button when the camera starts", true);
     await page.click("#btn-stop");
     check("camera: stopped, tracks released",
       await page.evaluate(() => !document.getElementById("video").srcObject && !document.body.classList.contains("scanning")));
@@ -104,11 +125,28 @@ const shot = (page, name) => (SHOTS ? page.screenshot({ path: SHOTS + "/" + name
     await page.waitForFunction(() => document.getElementById("status").dataset.tone === "error", null, { timeout: 30000 });
     check("image without a code: message, no sheet", !(await page.locator("#dlg-result[open]").count()));
 
+    await pick("mixed.png");
+    await open(page, "#dlg-result");
+    const m1 = await text(page, "#res-text");
+    await page.click("#res-next");
+    check("image: a dark-on-light and a light-on-dark symbol are both listed",
+      [m1, await text(page, "#res-text")].sort().join("|") === "dark on light|light on dark", m1);
+    await page.click("#res-again");
+
+    await pick("tiny-photo.png");
+    await open(page, "#dlg-result", 90000);
+    check("image: very small code in a 12-megapixel photo (second look in tiles)", (await text(page, "#res-text")) === "https://example.com/tiny-code");
+    await page.click("#res-again");
+
     // ---- history, settings, theme
     await page.click("#btn-history");
     await open(page, "#dlg-history");
     const n = await page.locator("#his-list li").count();
     check("history holds the scans", n >= 5, String(n));
+    check("history: the Wi-Fi password is not stored", await page.evaluate(() => {
+      const h = localStorage.getItem("fqr.history");
+      return h.includes("Cafe") && !h.includes("p@ss");
+    }));
     await shot(page, "history-ja");
     await page.click("#his-list li >> nth=0 >> button");
     await open(page, "#dlg-result");
@@ -127,16 +165,34 @@ const shot = (page, name) => (SHOTS ? page.screenshot({ path: SHOTS + "/" + name
     await shot(page, "home-ja-dark", true);
     await page.selectOption("#theme", "light");
 
-    // ---- languages
+    // ---- languages: a menu of links, operated with the keyboard
+    await page.focus("#lang-menu summary");
+    await page.keyboard.press("Enter");
+    await page.keyboard.press("ArrowDown");
+    await page.keyboard.press("ArrowDown");
+    check("language menu: arrow keys do not change the page", page.url() === BASE && await page.evaluate(() => document.getElementById("lang-menu").open));
+    await page.keyboard.press("Escape");
+    check("language menu: Escape closes it and keeps the focus", await page.evaluate(() => !document.getElementById("lang-menu").open && document.activeElement.tagName === "SUMMARY"));
     for (const [code, lang, word] of [["en", "en", "Start camera"], ["zh", "zh-Hans", "打开摄像头"], ["ko", "ko", "카메라 켜기"],
       ["vi", "vi", "Bật camera"], ["ja", "ja", "カメラを起動"]]) {
-      await Promise.all([page.waitForNavigation(), page.selectOption("#lang", code)]);
+      await page.click("#lang-menu summary");
+      await Promise.all([page.waitForNavigation(), page.click('#lang-menu a[hreflang="' + lang + '"]')]);
       const okUrl = page.url() === BASE + (code === "ja" ? "" : code + "/");
       check("language " + code + ": url, lang attribute, text",
         okUrl && (await page.getAttribute("html", "lang")) === lang && (await text(page, "#btn-start")).trim() === word,
         page.url() + " " + (await text(page, "#btn-start")));
       if (code !== "ja") await shot(page, "home-" + code, true);
     }
+    // ---- narrow screens: nothing may be cut off
+    await page.setViewportSize({ width: 320, height: 568 });
+    for (const code of ["", "en/", "zh/", "ko/", "vi/"]) {
+      await page.goto(BASE + code);
+      const over = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+      check("320 px wide, " + (code || "ja/") + ": no horizontal overflow", over <= 0, String(over));
+    }
+    await shot(page, "home-vi-320");
+    await page.setViewportSize({ width: 412, height: 915 });
+    await page.goto(BASE);
 
     // ---- offline
     await page.evaluate(() => navigator.serviceWorker.ready);
@@ -151,6 +207,19 @@ const shot = (page, name) => (SHOTS ? page.screenshot({ path: SHOTS + "/" + name
     await page.goto(BASE + "en/");
     check("offline: another language page loads", (await page.getAttribute("html", "lang")) === "en");
     await ctx.setOffline(false);
+    await ctx.close();
+  });
+
+  // ---- a very small code in a full-HD camera picture: read from the middle of the frame at full resolution
+  await withBrowser("tiny-camera.y4m", true, async (browser) => {
+    const ctx = await browser.newContext({ viewport: { width: 412, height: 915 }, locale: "en-US", permissions: ["camera"] });
+    const page = await ctx.newPage();
+    watch(page, "tiny");
+    await page.goto(BASE + "en/");
+    await page.click("#btn-start");
+    await open(page, "#dlg-result", 60000);
+    check("camera: very small code (1.2 px per module in a 1920x1080 frame)", (await text(page, "#res-text")) === "https://example.com/tiny-code",
+      await page.evaluate(() => document.getElementById("video").videoWidth + "x" + document.getElementById("video").videoHeight));
     await ctx.close();
   });
 

@@ -2,13 +2,14 @@
 // handed to a worker that runs the fqr decoder (WebAssembly). Decoded text is
 // only ever written with textContent, and links are opened by the person, never
 // by the app.
-import { classify } from "./payload.js";
+import { classify, forHistory } from "./payload.js";
 
 const $ = (id) => document.getElementById(id);
 const T = JSON.parse($("i18n").textContent);
 const BASE = new URL("../", import.meta.url).href;      // site root
 const SCAN_SIDES = [640, 800, 1024];                     // long side of the frames handed to the decoder
 const STILL_MAX_PIXELS = 4e6;
+const TILE = 1800, TILE_OVERLAP = 320;                   // large photos: second look in tiles at full resolution
 const HISTORY_MAX = 50, TEXT_MAX = 4000;
 
 const el = {
@@ -17,12 +18,12 @@ const el = {
   start: $("btn-start"), stop: $("btn-stop"), image: $("btn-image"), image2: $("btn-image2"),
   torch: $("btn-torch"), flip: $("btn-flip"), zoomWrap: $("zoom-wrap"), zoom: $("zoom"), zoomOut: $("zoom-out"),
   history: $("btn-history"), settings: $("btn-settings"), install: $("btn-install"),
-  lang: $("lang"), theme: $("theme"), toast: $("toast"), toastText: $("toast-text"), toastAction: $("toast-action"),
+  langMenu: $("lang-menu"), theme: $("theme"), toast: $("toast"), toastText: $("toast-text"), toastAction: $("toast-action"),
   dlgResult: $("dlg-result"), dlgHistory: $("dlg-history"), dlgSettings: $("dlg-settings"),
   resKind: $("res-kind"), resFields: $("res-fields"), resText: $("res-text"), resCaution: $("res-caution"),
   resHost: $("res-host"), resBlocked: $("res-blocked"), resCopy: $("res-copy"), resCopyPass: $("res-copy-pass"),
   resOpen: $("res-open"), resShare: $("res-share"), resMeta: $("res-meta"), resPager: $("res-pager"),
-  resPrev: $("res-prev"), resNext: $("res-next"), resCount: $("res-count"),
+  resPrev: $("res-prev"), resNext: $("res-next"), resCount: $("res-count"), resLive: $("res-live"),
   hisList: $("his-list"), hisEmpty: $("his-empty"), hisClear: $("his-clear"),
   setContinuous: $("set-continuous"), setVibrate: $("set-vibrate"), setHistory: $("set-history"),
 };
@@ -49,11 +50,16 @@ if (!Array.isArray(history)) history = [];
 function setStatus(key, tone) {
   el.status.textContent = T[key] || key;
   if (tone) el.status.dataset.tone = tone; else delete el.status.dataset.tone;
+  // while the camera fills the screen the status line is behind it
+  if (tone === "error" && el.body.classList.contains("scanning")) toast(T[key] || key);
 }
 
 let toastTimer = 0;
 function toast(text, action) {
   clearTimeout(toastTimer);
+  // An open modal dialog makes everything outside it inert and covers it: show the toast inside the dialog.
+  const host = document.querySelector("dialog[open]") || el.body;
+  if (el.toast.parentElement !== host) host.append(el.toast);
   el.toastText.textContent = text;
   el.toastAction.hidden = !action;
   if (action) {
@@ -76,6 +82,7 @@ for (const d of [el.dlgResult, el.dlgHistory, el.dlgSettings]) {
   d.addEventListener("click", (e) => {
     if (e.target === d || e.target.closest("[data-close]")) closeDialog(d);   // backdrop or a close button
   });
+  d.addEventListener("close", () => { if (el.toast.parentElement === d) el.body.append(el.toast); });
 }
 
 // ---------------------------------------------------------------- theme and language
@@ -93,12 +100,14 @@ function applyTheme(mode) {
   el.theme.value = ["auto", "light", "dark"].includes(saved) ? saved : "auto";
   applyTheme(el.theme.value);
   el.theme.addEventListener("change", () => { store.set("fqr.theme", el.theme.value); applyTheme(el.theme.value); });
-  el.lang.value = T._lang;
-  el.lang.addEventListener("change", () => {
-    const path = T._paths[el.lang.value];
-    if (path === undefined) return;
-    store.set("fqr.lang", el.lang.value);
-    location.href = BASE + path;
+  // language menu: a list of links (a <select> would change the page on every arrow key)
+  const summary = el.langMenu.querySelector("summary");
+  document.addEventListener("click", (e) => { if (el.langMenu.open && !el.langMenu.contains(e.target)) el.langMenu.open = false; });
+  el.langMenu.addEventListener("focusout", (e) => {
+    if (el.langMenu.open && e.relatedTarget && !el.langMenu.contains(e.relatedTarget)) el.langMenu.open = false;
+  });
+  el.langMenu.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && el.langMenu.open) { el.langMenu.open = false; summary.focus(); e.stopPropagation(); }
   });
 }
 
@@ -154,6 +163,12 @@ const cam = { stream: null, track: null, facing: "environment", scanning: false,
   wanted: false, bitmapOk: true, misses: 0, lastText: "", lastAt: 0, wake: null, zoomBusy: false, zoomNext: null,
   session: 0, side: SCAN_SIDES.length - 1, cost: 0 };
 let grabCanvas = null, grabCtx = null, overlayTimer = 0;
+const immersive = window.matchMedia("(max-width: 640px), (display-mode: fullscreen), (display-mode: standalone)");
+function coverPage() {
+  const on = cam.scanning && immersive.matches;
+  document.querySelectorAll("header.top, .hero, .under, .privacy, main > section.block, footer.foot").forEach((n) => { n.inert = on; });
+}
+if (immersive.addEventListener) immersive.addEventListener("change", coverPage);
 
 function cameraError(err) {
   const n = err && err.name;
@@ -188,6 +203,8 @@ async function startCamera() {
     cam.scanning = true; cam.paused = false; cam.misses = 0;
     el.body.classList.add("scanning");
     el.placeholder.hidden = true; el.hud.hidden = false; el.reticle.hidden = false; el.hint.hidden = false;
+    coverPage();
+    el.stop.focus({ preventScroll: true });       // the start button is hidden now
     setupControls();
     requestWake();
     await ensureWorker();
@@ -212,6 +229,7 @@ function releaseStream() {
   el.placeholder.hidden = false; el.hud.hidden = true; el.reticle.hidden = true; el.hint.hidden = true;
   el.torch.hidden = true; el.torch.setAttribute("aria-pressed", "false"); el.zoomWrap.hidden = true;
   clearOverlay();
+  coverPage();
   if (cam.wake) { cam.wake.release().catch(() => {}); cam.wake = null; }
 }
 
@@ -220,7 +238,10 @@ function stopCamera(keepWanted) {
   if (!keepWanted) cam.wanted = false;
   releaseStream();
   if (worker) worker.postMessage({ type: "reset" });
-  if (!keepWanted) setStatus("status_idle");
+  if (!keepWanted) {
+    setStatus("status_idle");
+    if (!document.querySelector("dialog[open]")) el.start.focus({ preventScroll: true });
+  }
 }
 
 async function requestWake() {
@@ -277,12 +298,19 @@ async function tick() {
   cam.busy = true;
   const session = cam.session;
   try {
-    const s = Math.min(1, SCAN_SIDES[cam.side] / Math.max(v.videoWidth, v.videoHeight));
-    const w = Math.max(21, Math.round(v.videoWidth * s)), h = Math.max(21, Math.round(v.videoHeight * s));
+    const vw = v.videoWidth, vh = v.videoHeight, side = SCAN_SIDES[cam.side];
+    const s = Math.min(1, side / Math.max(vw, vh));
+    const deep = cam.misses % 8 === 7;
+    // Usually the whole picture, reduced. Every eighth frame without a result gets the full search,
+    // on the middle of the picture at the camera's own resolution (very small codes).
+    let sx = 0, sy = 0, sw = vw, sh = vh;
+    if (deep && s < 1) { sw = Math.min(vw, side); sh = Math.min(vh, side); sx = (vw - sw) >> 1; sy = (vh - sh) >> 1; }
+    const k = deep ? 1 : s;
+    const w = Math.max(21, Math.round(sw * k)), h = Math.max(21, Math.round(sh * k));
     let msg = null, transfer = null;
     if (workerCaps.offscreen && cam.bitmapOk && typeof createImageBitmap === "function") {
       try {
-        const bmp = await createImageBitmap(v, { resizeWidth: w, resizeHeight: h, resizeQuality: "low" });
+        const bmp = await createImageBitmap(v, sx, sy, sw, sh, { resizeWidth: w, resizeHeight: h, resizeQuality: "low" });
         msg = { bitmap: bmp }; transfer = [bmp];
       } catch (e) {
         cam.bitmapOk = false;
@@ -294,16 +322,21 @@ async function tick() {
         grabCtx = grabCanvas.getContext("2d", { willReadFrequently: true, alpha: false });
       }
       if (grabCanvas.width !== w || grabCanvas.height !== h) { grabCanvas.width = w; grabCanvas.height = h; }
-      grabCtx.drawImage(v, 0, 0, w, h);
+      grabCtx.drawImage(v, sx, sy, sw, sh, 0, 0, w, h);
       const d = grabCtx.getImageData(0, 0, w, h);
       msg = { rgba: d.data.buffer, w, h }; transfer = [d.data.buffer];
     }
     msg.type = "frame";
-    msg.deep = cam.misses % 8 === 7;
+    msg.deep = deep;
     const res = await scanJob(msg, transfer);
     if (session !== cam.session || !cam.scanning) return;
-    if (res.error === "size") cam.bitmapOk = false;          // the browser ignored the resize: use the canvas path
-    if (res.results.length) {
+    if (res.error === "size" || res.w !== w || res.h !== h) cam.bitmapOk = false;   // the browser ignored the crop / resize: use the canvas path
+    if (res.results.length && res.w === w && res.h === h) {
+      // corners in the coordinates of the video frame
+      for (const r of res.results) {
+        for (let i = 0; i < 8; i += 2) { r.corners[i] = sx + r.corners[i] * sw / w; r.corners[i + 1] = sy + r.corners[i + 1] * sh / h; }
+      }
+      res.w = vw; res.h = vh;
       onCameraResult(res);
     } else {
       cam.misses++;
@@ -399,17 +432,37 @@ async function scanImage(blob) {
     }
     const sw = source.width || source.naturalWidth, sh = source.height || source.naturalHeight;
     if (!sw || !sh) throw new Error("empty image");
-    const s = Math.min(1, Math.sqrt(STILL_MAX_PIXELS / (sw * sh)));
-    const w = Math.max(1, Math.round(sw * s)), h = Math.max(1, Math.round(sh * s));
     const c = document.createElement("canvas");
-    c.width = w; c.height = h;
     const g = c.getContext("2d", { willReadFrequently: true });
-    g.fillStyle = "#fff"; g.fillRect(0, 0, w, h);            // transparent images: a white background
-    g.drawImage(source, 0, 0, w, h);
-    const d = g.getImageData(0, 0, w, h);
+    // a part of the picture, reduced to at most 4 megapixels, through the decoder
+    const look = async (x0, y0, pw, ph, quick) => {
+      const k = Math.min(1, Math.sqrt(STILL_MAX_PIXELS / (pw * ph)));
+      const w = Math.max(1, Math.round(pw * k)), h = Math.max(1, Math.round(ph * k));
+      c.width = w; c.height = h;
+      g.fillStyle = "#fff"; g.fillRect(0, 0, w, h);          // transparent images: a white background
+      g.drawImage(source, x0, y0, pw, ph, 0, 0, w, h);
+      const d = g.getImageData(0, 0, w, h);
+      return scanJob({ type: "image", rgba: d.data.buffer, w, h, quick }, [d.data.buffer]);
+    };
     let res;
     try {
-      res = await scanJob({ type: "image", rgba: d.data.buffer, w, h }, [d.data.buffer]);
+      res = await look(0, 0, sw, sh, false);
+      if (!res.results.length && sw * sh > STILL_MAX_PIXELS) {
+        // The photo was reduced for the first look, which loses very small codes:
+        // go over it again in overlapping tiles at full resolution.
+        const nx = Math.min(4, Math.ceil(sw / TILE)), ny = Math.min(4, Math.ceil(sh / TILE));
+        const tw = Math.min(sw, Math.ceil(sw / nx) + TILE_OVERLAP), th = Math.min(sh, Math.ceil(sh / ny) + TILE_OVERLAP);
+        const found = new Map();
+        for (let ty = 0; ty < ny; ty++) {
+          for (let tx = 0; tx < nx; tx++) {
+            const x0 = nx > 1 ? Math.round(tx * (sw - tw) / (nx - 1)) : 0, y0 = ny > 1 ? Math.round(ty * (sh - th) / (ny - 1)) : 0;
+            const part = await look(x0, y0, tw, th, true);
+            for (const r of part.results) if (!found.has(r.text)) found.set(r.text, r);
+            res.ms += part.ms;
+          }
+        }
+        res.results = [...found.values()];
+      }
     } catch (e) {
       setStatus("err_engine", "error");
       return;
@@ -462,7 +515,7 @@ function renderResult() {
   el.resCount.textContent = (shown.index + 1) + " / " + shown.list.length;
   el.resMeta.replaceChildren();
   if (r.version) {
-    const flags = [r.inverted ? "inverted" : "", r.mirrored ? "mirrored" : "", r.gs1 ? "GS1" : ""].filter(Boolean).join(", ");
+    const flags = [r.inverted ? T.f_inverted : "", r.mirrored ? T.f_mirrored : "", r.gs1 ? "GS1" : ""].filter(Boolean).join(", ");
     addRow(el.resMeta, T.d_symbol, (r.micro ? "Micro QR M" + r.version : "QR " + r.version + " (" + (17 + 4 * r.version) + "×" + (17 + 4 * r.version) + ")") + (flags ? " · " + flags : ""));
     if (r.ec && r.ec !== "-") addRow(el.resMeta, T.d_ec, r.ec);
     if (r.bytes) addRow(el.resMeta, T.d_bytes, String(r.bytes.length));
@@ -483,6 +536,8 @@ async function copyText(text) {
   try {
     await navigator.clipboard.writeText(text);
     toast(T.copied);
+    el.resLive.textContent = "";
+    setTimeout(() => { el.resLive.textContent = T.copied; }, 50);      // announced by screen readers
   } catch (e) {
     // no clipboard permission: select the text so that it can be copied by hand
     const range = document.createRange();
@@ -500,14 +555,21 @@ el.resPrev.addEventListener("click", () => { shown.index = (shown.index + shown.
 el.resNext.addEventListener("click", () => { shown.index = (shown.index + 1) % shown.list.length; renderResult(); });
 el.dlgResult.addEventListener("close", () => {
   cam.paused = false; cam.misses = 0; cam.lastAt = Date.now();
+  el.resLive.textContent = "";
   if (worker) worker.postMessage({ type: "reset" });
-  if (cam.scanning) setStatus("status_scanning"); else if (!el.status.dataset.tone || el.status.dataset.tone === "ok") setStatus("status_idle");
+  if (cam.scanning) {
+    setStatus("status_scanning");
+    el.stop.focus({ preventScroll: true });       // the sheet was opened by the camera, not by a button
+  } else if (!el.status.dataset.tone || el.status.dataset.tone === "ok") {
+    setStatus("status_idle");
+  }
 });
 
 // ---------------------------------------------------------------- history and settings
 function remember(text) {
   if (!settings.history) return;
-  const t = text.length > TEXT_MAX ? text.slice(0, TEXT_MAX) : text;
+  const safe = forHistory(text);                  // a Wi-Fi password is not kept
+  const t = safe.length > TEXT_MAX ? safe.slice(0, TEXT_MAX) : safe;
   history = history.filter((x) => x && x.t !== t);
   history.unshift({ t, ts: Date.now() });
   if (history.length > HISTORY_MAX) history.length = HISTORY_MAX;
@@ -592,6 +654,10 @@ document.addEventListener("paste", (e) => {
       return;
     }
   }
+});
+
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && cam.scanning && !document.querySelector("dialog[open]") && !el.langMenu.open) stopCamera();
 });
 
 // the camera is released while the page is in the background

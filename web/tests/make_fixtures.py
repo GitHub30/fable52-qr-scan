@@ -48,4 +48,25 @@ two[20:20 + b.shape[0], 380:380 + b.shape[1]] = b
 cv2.imwrite(os.path.join(OUT, "two.png"), two)
 cv2.imwrite(os.path.join(OUT, "script.png"), np.pad(symbol("javascript:alert(document.domain)//<img src=x onerror=alert(1)>", 5), 30, constant_values=255))
 cv2.imwrite(os.path.join(OUT, "nocode.png"), cv2.resize(np.random.RandomState(5).randint(0, 255, (60, 80), dtype=np.uint8), (640, 480)))
+# one dark-on-light and one light-on-dark symbol in the same image
+mixed = np.full((420, 760), 255, np.uint8)
+dark = symbol("dark on light", 6)
+mixed[20:20 + dark.shape[0], 20:20 + dark.shape[1]] = dark
+inv = 255 - symbol("light on dark", 6)
+mixed[20:20 + inv.shape[0], 380:380 + inv.shape[1]] = inv
+cv2.imwrite(os.path.join(OUT, "mixed.png"), mixed)
+
+# very small symbols (about 1.2 pixels per module) in large pictures: a 12-megapixel photo and a full-HD camera frame
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "bench"))
+import synth
+TINY_TEXT, _, tiny = synth.make_case(4242, module_px=1.2, blur=0.3, noise=3, canvas=(480, 360), payload="https://example.com/tiny-code")
+photo = np.clip(np.full((3000, 4000), 150, np.float32) + np.random.RandomState(1).normal(0, 3, (3000, 4000)), 0, 255).astype(np.uint8)
+photo[1200:1560, 2900:3380] = tiny[0]
+cv2.imwrite(os.path.join(OUT, "tiny-photo.png"), photo)
+frames = []
+for i in range(4):
+    fr = np.clip(np.full((1080, 1920), 150, np.float32) + np.random.RandomState(10 + i).normal(0, 3, (1080, 1920)), 0, 255).astype(np.uint8)
+    fr[360:720, 720:1200] = tiny[0]
+    frames.append(fr)
+y4m(os.path.join(OUT, "tiny-camera.y4m"), frames)
 print("fixtures in", OUT, sorted(os.listdir(OUT)))
