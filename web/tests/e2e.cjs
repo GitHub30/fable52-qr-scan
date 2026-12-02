@@ -27,7 +27,8 @@ async function withBrowser(video, fakeUi, fn) {
   const args = ["--use-fake-device-for-media-stream"];
   if (fakeUi) args.push("--use-fake-ui-for-media-stream");
   if (video) args.push("--use-file-for-fake-video-capture=" + FIX + "/" + video);
-  const browser = await chromium.launch({ args });
+  // E2E_PROXY: proxy for a remote BASE_URL (for example the deployed site from a sandbox)
+  const browser = await chromium.launch({ args, proxy: process.env.E2E_PROXY ? { server: process.env.E2E_PROXY } : undefined });
   try { await fn(browser); } finally { await browser.close(); }
 }
 

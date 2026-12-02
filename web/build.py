@@ -3,6 +3,7 @@
 
     python3 web/build.py            # site for https://github30.github.io/fable52-qr-scan/
     SITE_URL=https://example.com/ python3 web/build.py
+    OUT_DIR=/tmp/site python3 web/build.py   # another output directory
 
 One page per language is rendered from src/template.html and src/i18n.json
 (Japanese at the root, the others in en/, zh/, ko/, vi/), with its own manifest.
@@ -14,7 +15,7 @@ import base64, datetime, hashlib, html, json, os, re, shutil, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SRC = os.path.join(HERE, "src")
-OUT = os.path.join(HERE, "site")
+OUT = os.environ.get("OUT_DIR") or os.path.join(HERE, "site")
 SITE = os.environ.get("SITE_URL", "https://github30.github.io/fable52-qr-scan/")
 if not SITE.endswith("/"):
     SITE += "/"

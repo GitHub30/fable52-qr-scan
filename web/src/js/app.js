@@ -7,7 +7,7 @@ import { classify } from "./payload.js";
 const $ = (id) => document.getElementById(id);
 const T = JSON.parse($("i18n").textContent);
 const BASE = new URL("../", import.meta.url).href;      // site root
-const SCAN_LONG_SIDE = 1024;                             // camera frames are scanned at this size
+const SCAN_SIDES = [640, 800, 1024];                     // long side of the frames handed to the decoder
 const STILL_MAX_PIXELS = 4e6;
 const HISTORY_MAX = 50, TEXT_MAX = 4000;
 
@@ -152,7 +152,7 @@ async function scanJob(msg, transfer) {
 // ---------------------------------------------------------------- camera
 const cam = { stream: null, track: null, facing: "environment", scanning: false, paused: false, busy: false,
   wanted: false, bitmapOk: true, misses: 0, lastText: "", lastAt: 0, wake: null, zoomBusy: false, zoomNext: null,
-  session: 0 };
+  session: 0, side: SCAN_SIDES.length - 1, cost: 0 };
 let grabCanvas = null, grabCtx = null, overlayTimer = 0;
 
 function cameraError(err) {
@@ -277,7 +277,7 @@ async function tick() {
   cam.busy = true;
   const session = cam.session;
   try {
-    const s = Math.min(1, SCAN_LONG_SIDE / Math.max(v.videoWidth, v.videoHeight));
+    const s = Math.min(1, SCAN_SIDES[cam.side] / Math.max(v.videoWidth, v.videoHeight));
     const w = Math.max(21, Math.round(v.videoWidth * s)), h = Math.max(21, Math.round(v.videoHeight * s));
     let msg = null, transfer = null;
     if (workerCaps.offscreen && cam.bitmapOk && typeof createImageBitmap === "function") {
@@ -303,7 +303,18 @@ async function tick() {
     const res = await scanJob(msg, transfer);
     if (session !== cam.session || !cam.scanning) return;
     if (res.error === "size") cam.bitmapOk = false;          // the browser ignored the resize: use the canvas path
-    if (res.results.length) onCameraResult(res); else cam.misses++;
+    if (res.results.length) {
+      onCameraResult(res);
+    } else {
+      cam.misses++;
+      // Slow device: scan smaller frames, so that the picture is searched several times a second.
+      // (Frames with the full search are left out of the average.)
+      if (!msg.deep && res.ms > 0) {
+        cam.cost = cam.cost ? 0.8 * cam.cost + 0.2 * res.ms : res.ms;
+        if (cam.cost > 140 && cam.side > 0) { cam.side--; cam.cost = 0; }
+        else if (cam.cost < 35 && cam.side < SCAN_SIDES.length - 1) { cam.side++; cam.cost = 0; }
+      }
+    }
   } catch (err) {
     if (session === cam.session && cam.scanning) {
       // the worker died: the next frame starts a new one; give up after repeated failures

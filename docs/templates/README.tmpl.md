@@ -9,6 +9,12 @@
 - 白黒反転、鏡像、1 画像内の複数シンボル、GS1(FNC1)、ECI・漢字モードの文字列化に対応
 - 誤読(違う内容を返すこと)を避ける設計:消失訂正には余裕を残し、短いブロックは ISO の誤復号防止符号語とパディングで検証
 
+## ブラウザで試す:fqr Scan
+
+**<https://github30.github.io/fable52-qr-scan/>** — fqr を WebAssembly にした、カメラで QR コードを読み取る Web アプリ(PWA)です。
+インストール不要、映像は端末の外に出ません。日本語・English・中文・한국어・Tiếng Việt に対応し、オフラインでも動きます。
+実装とビルド方法は [web/README.md](web/README.md) にあります。
+
 ## 他デコーダとの比較(抜粋)
 
 全結果と計測条件は [docs/BENCHMARK.md](docs/BENCHMARK.md)、同じ課題で作られた qrscan(Opus 5.5 製)・neonqr(Gemini 4 製)との
@@ -223,3 +229,4 @@ python3 bench/make_docs.py
 | `bench/` | 比較ベンチマーク一式と結果(`bench/results/*.json`) |
 | `tests/` | RS 符号のランダムテスト、全バージョン往復テスト、Micro QR テスト、頑健性テスト、レビュー指摘の回帰テスト |
 | `docs/` | ベンチマーク全表、qrscan・neonqr との比較、敵対的レビューの記録 |
+| `web/` | カメラで読み取る Web アプリ fqr Scan(WebAssembly、PWA、5 言語)。GitHub Pages に公開 |
