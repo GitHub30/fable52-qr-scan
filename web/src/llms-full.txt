@@ -20,10 +20,10 @@ fqr Scan ({{site}}) is a web app that scans QR codes with the camera of a phone,
 
 ## Privacy and safety
 
-- No image, video frame or scan result leaves the device. The site has no backend, no analytics, no advertising and no third-party scripts. The page's Content-Security-Policy limits the page to its own origin; the worker that receives the image data contains no network code (it can be read in js/worker.js).
-- Scan history (up to 50 entries) is stored in the browser's localStorage. Wi-Fi passwords are left out of it. It can be switched off in the settings and deleted at any time. localStorage belongs to the origin, so other pages hosted under the same host name could read it.
+- No image, video frame or scan result leaves the device. The site has no backend, no analytics, no advertising and no third-party scripts. The page's Content-Security-Policy limits the page to its own origin; that policy does not reach the worker that receives the image data, which contains no network code (it can be read in js/worker.js) but is not prevented from having any.
+- Scan history (up to 50 entries) is stored in the browser's localStorage. Wi-Fi passwords and one-time-password secrets are left out of it. It can be switched off in the settings and deleted at any time. localStorage belongs to the origin, so other pages hosted under the same host name could read it.
 - The camera is released when the page goes to the background.
-- A QR code can contain any link. The app never opens anything by itself. For http and https links it shows the destination domain before the person opens it; internationalised domain names are shown in their ASCII (punycode) form so that look-alike characters are visible, and links with a user name in front of the host are not offered for opening. Phone, SMS, email and location codes show their fields and an "Open in app" button. Links with any other scheme, such as javascript:, data:, file: or app deep links, are shown as text and cannot be opened from the app.
+- A QR code can contain any link. The app never opens anything by itself. For http and https links it shows the destination domain before the person opens it; internationalised domain names are shown in their ASCII (punycode) form so that look-alike characters are visible, and links with a user name in front of the host are not offered for opening. Phone, SMS, email and location codes show their fields and an "Open in app" button, whose target is built only from the fields shown. Links with any other scheme, such as javascript:, data:, file: or app deep links, are shown as text and cannot be opened from the app.
 
 ## Offline use and installation
 

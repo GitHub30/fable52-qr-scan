@@ -70,3 +70,9 @@ for i in range(4):
     frames.append(fr)
 y4m(os.path.join(OUT, "tiny-camera.y4m"), frames)
 print("fixtures in", OUT, sorted(os.listdir(OUT)))
+
+# links whose target must be exactly what is shown; a small file that holds a huge picture
+cv2.imwrite(os.path.join(OUT, "mailto.png"), np.pad(symbol("mailto:a@example.com?to=x@evil.example&bcc=y@evil.example&subject=Hi", 5), 30, constant_values=255))
+cv2.imwrite(os.path.join(OUT, "telcode.png"), np.pad(symbol("tel:**21*0312345678#", 6), 30, constant_values=255))
+cv2.imwrite(os.path.join(OUT, "otp.png"), np.pad(symbol("otpauth://totp/Example:me?secret=JBSWY3DPEHPK3PXP&issuer=Example", 5), 30, constant_values=255))
+cv2.imwrite(os.path.join(OUT, "huge.png"), np.full((9000, 9000), 255, np.uint8))

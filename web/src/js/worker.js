@@ -30,6 +30,12 @@ async function init() {
   M = await createFqr({ locateFile: (p) => base + p });
   scratch = M._malloc(256);
   mf = M._fqr_mf_new(1, 0);     // effort 1, first symbol only
+  // The decoder is loaded: nothing in this worker needs the network from here on. The page's
+  // Content-Security-Policy does not reach a worker, so the ways out are removed here
+  // (a precaution, not a guarantee).
+  for (const k of ["fetch", "XMLHttpRequest", "WebSocket", "EventSource", "importScripts", "WebTransport", "BroadcastChannel"]) {
+    try { Object.defineProperty(self, k, { value: undefined, configurable: false, writable: false }); } catch (e) { /* stays */ }
+  }
 }
 
 function ensure(ptrName, need) {

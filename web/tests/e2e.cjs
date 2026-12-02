@@ -138,6 +138,25 @@ const shot = (page, name) => (SHOTS ? page.screenshot({ path: SHOTS + "/" + name
     check("image: very small code in a 12-megapixel photo (second look in tiles)", (await text(page, "#res-text")) === "https://example.com/tiny-code");
     await page.click("#res-again");
 
+    // ---- "open in app" opens what is shown, nothing more
+    await pick("mailto.png");
+    await open(page, "#dlg-result");
+    check("mail link: rebuilt from the fields shown (no hidden to= or bcc=)", (await page.getAttribute("#res-open", "href")) === "mailto:a@example.com?subject=Hi",
+      await page.getAttribute("#res-open", "href"));
+    await page.click("#res-again");
+    await pick("telcode.png");
+    await open(page, "#dlg-result");
+    check("phone service code: shown, not offered for dialling", await page.locator("#res-open").isHidden());
+    await page.click("#res-again");
+    await pick("otp.png");
+    await open(page, "#dlg-result");
+    await page.click("#res-again");
+    check("history: a one-time-password secret is not stored", await page.evaluate(() => !localStorage.getItem("fqr.history").includes("JBSWY3DP")));
+    const before = Date.now();
+    await pick("huge.png");
+    await page.waitForFunction(() => document.getElementById("status").dataset.tone === "error");
+    check("image of 81 megapixels in a small file: refused before decoding", Date.now() - before < 5000 && !(await page.locator("#dlg-result").evaluate((d) => d.open)));
+
     // ---- history, settings, theme
     await page.click("#btn-history");
     await open(page, "#dlg-history");
@@ -157,6 +176,25 @@ const shot = (page, name) => (SHOTS ? page.screenshot({ path: SHOTS + "/" + name
     await page.uncheck("#set-history");
     await page.click("#dlg-settings [data-close]");
     check("switching history off deletes it", await page.evaluate(() => JSON.parse(localStorage.getItem("fqr.history")).length === 0));
+    // a second tab that was opened before the deletion must not bring the history back
+    await page.click("#btn-settings");
+    await open(page, "#dlg-settings");
+    await page.check("#set-history");
+    await page.click("#dlg-settings [data-close]");
+    await pick("kanji.png"); await open(page, "#dlg-result"); await page.click("#res-again");
+    const tab = await page.context().newPage();
+    await tab.goto(page.url());
+    await page.click("#btn-history"); await open(page, "#dlg-history");
+    await page.click("#his-clear"); await page.click("#dlg-history [data-close]");
+    await tab.setInputFiles("#file", FIX + "/wifi.png");
+    await tab.locator("#dlg-result[open]").waitFor();
+    check("history deleted in one tab is not restored by a scan in another", await page.evaluate(() => JSON.parse(localStorage.getItem("fqr.history")).length === 1));
+    await tab.evaluate(() => localStorage.setItem("fqr.history", JSON.stringify([{ t: "x", ts: 1e300 }, { t: 5 }, null, { t: "ok", ts: "bad" }])));
+    await tab.reload();
+    await tab.click("#btn-history");
+    await tab.locator("#dlg-history[open]").waitFor();
+    check("damaged history entries do not break the history", (await tab.locator("#his-list li").count()) === 2);
+    await tab.close();
     await shot(page, "home-ja");
     await page.selectOption("#theme", "dark");
     check("dark theme applied", (await page.getAttribute("html", "data-theme")) === "dark");

@@ -40,8 +40,17 @@ function vcardFields(text) {
   };
 }
 
+// A plain phone number: digits with the usual separators. Anything else (service codes with * and #,
+// pauses, words) is shown but not offered for dialling, so that what is dialled is what is shown.
+function plainNumber(num) {
+  const t = num.trim();
+  if (!/^\+?[\d\s().-]{1,40}$/.test(t)) return "";
+  const n = t.replace(/[^\d+]/g, "");
+  return /^\+?\d{2,20}$/.test(n) ? n : "";
+}
+
 function telHref(num) {
-  const n = num.replace(/[^\d+*#,;]/g, "");
+  const n = plainNumber(num);
   return n ? "tel:" + n : "";
 }
 
@@ -108,7 +117,7 @@ export function classify(text) {
     const num = m ? m[1] : "", body = m && m[2] ? m[2] : "";
     if (num) res.fields.push(["m_to", num]);
     if (body) res.fields.push(["m_body", body]);
-    const n = num.replace(/[^\d+]/g, "");
+    const n = plainNumber(num);
     if (n) res.href = "sms:" + n + (body ? "?body=" + encodeURIComponent(body) : "");
     return res;
   }
@@ -139,7 +148,11 @@ export function classify(text) {
       const sub = u.searchParams.get("subject"), body = u.searchParams.get("body");
       if (sub) res.fields.push(["m_subject", sub]);
       if (body) res.fields.push(["m_body", body]);
-      if (/^[^\s<>"]+@[^\s<>"]+$/.test(to)) res.href = u.href;
+      // the link is built again from the fields that are shown (no hidden to=, cc= or bcc=)
+      if (/^[^\s@<>",;?&]+@[^\s@<>",;?&]+$/.test(to)) {
+        const q = [sub ? "subject=" + encodeURIComponent(sub) : "", body ? "body=" + encodeURIComponent(body) : ""].filter(Boolean).join("&");
+        res.href = "mailto:" + encodeURIComponent(to).replace(/%40/g, "@") + (q ? "?" + q : "");
+      }
     }
     return res;
   }
@@ -169,10 +182,21 @@ export function classify(text) {
 }
 
 /**
- * The text as it is kept in the scan history: a Wi-Fi password is left out
- * (the history is stored unencrypted in the browser).
+ * The text as it is kept in the scan history (which is stored unencrypted in the browser):
+ * a Wi-Fi password is left out, and a one-time-password secret is not kept at all ("" is returned).
  */
 export function forHistory(text) {
-  if (!/^\s*WIFI:/i.test(text)) return text;
-  return text.replace(/(^\s*WIFI:|;)P:(?:\\.|[^;\\])*;/i, "$1");
+  if (/^\s*otpauth(-migration)?:/i.test(text)) return "";
+  const m = /^\s*WIFI:/i.exec(text);
+  if (!m) return text;
+  // fields end at an unescaped ";" (the last one may be unterminated); the field with the key P goes
+  let out = m[0], field = "";
+  const flush = (end) => { if (!/^\s*P:/i.test(field)) out += field + end; field = ""; };
+  for (let i = m[0].length; i < text.length; i++) {
+    const c = text[i];
+    if (c === "\\" && i + 1 < text.length) { field += c + text[++i]; continue; }
+    if (c === ";") flush(";"); else field += c;
+  }
+  flush("");
+  return out;
 }

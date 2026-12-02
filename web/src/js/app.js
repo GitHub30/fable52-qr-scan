@@ -9,6 +9,10 @@ const T = JSON.parse($("i18n").textContent);
 const BASE = new URL("../", import.meta.url).href;      // site root
 const SCAN_SIDES = [640, 800, 1024];                     // long side of the frames handed to the decoder
 const STILL_MAX_PIXELS = 4e6;
+const IMAGE_MAX_PIXELS = 50e6;                            // larger pictures are refused before they are decoded
+const STILL_BUDGET = 12000;                               // ms after which the search in tiles is given up
+const INIT_TIMEOUT = 30000, PLAY_TIMEOUT = 10000;         // ms: loading the decoder, first picture of the camera
+const JOB_TIMEOUT = { frame: 15000, image: 45000 };       // ms without an answer after which the worker is replaced
 const TILE = 1800, TILE_OVERLAP = 320;                   // large photos: second look in tiles at full resolution
 const HISTORY_MAX = 50, TEXT_MAX = 4000;
 
@@ -42,9 +46,22 @@ const store = {
     try { localStorage.setItem(key, JSON.stringify(value)); } catch (e) { /* private mode, quota */ }
   },
 };
-const settings = Object.assign({ continuous: false, vibrate: true, history: true }, store.get("fqr.settings", {}));
-let history = store.get("fqr.history", []);
-if (!Array.isArray(history)) history = [];
+// Settings and history are shared by every tab and window of the app: they are read again
+// before each change and when another tab changes them, so that a deletion in one tab is
+// not undone by the next scan in another.
+const settings = { continuous: false, vibrate: true, history: true };
+let history = [];
+function loadSettings() {
+  const v = store.get("fqr.settings", {});
+  for (const k of Object.keys(settings)) if (v && typeof v[k] === "boolean") settings[k] = v[k];
+}
+function loadHistory() {
+  const v = store.get("fqr.history", []);
+  history = (Array.isArray(v) ? v : []).filter((x) => x && typeof x.t === "string")
+    .map((x) => ({ t: x.t.slice(0, TEXT_MAX), ts: Number.isFinite(x.ts) && Math.abs(x.ts) < 8e15 ? x.ts : 0 })).slice(0, HISTORY_MAX);
+}
+loadSettings();
+loadHistory();
 
 // ---------------------------------------------------------------- small UI helpers
 function setStatus(key, tone) {
@@ -54,9 +71,10 @@ function setStatus(key, tone) {
   if (tone === "error" && el.body.classList.contains("scanning")) toast(T[key] || key);
 }
 
-let toastTimer = 0;
+let toastTimer = 0, offer = null;        // offer: a toast with a button that waits for an answer
 function toast(text, action) {
   clearTimeout(toastTimer);
+  if (action) offer = { text, action };
   // An open modal dialog makes everything outside it inert and covers it: show the toast inside the dialog.
   const host = document.querySelector("dialog[open]") || el.body;
   if (el.toast.parentElement !== host) host.append(el.toast);
@@ -64,10 +82,11 @@ function toast(text, action) {
   el.toastAction.hidden = !action;
   if (action) {
     el.toastAction.textContent = action.label;
-    el.toastAction.onclick = () => { el.toast.hidden = true; action.run(); };
+    el.toastAction.onclick = () => { el.toast.hidden = true; offer = null; action.run(); };
   }
   el.toast.hidden = false;
-  if (!action) toastTimer = setTimeout(() => { el.toast.hidden = true; }, 2600);
+  // a short message must not replace a pending offer for good
+  if (!action) toastTimer = setTimeout(() => { el.toast.hidden = true; if (offer) toast(offer.text, offer.action); }, 2600);
 }
 
 function openDialog(d) {
@@ -142,8 +161,12 @@ function ensureWorker() {
       const j = jobs.get(m.id);
       if (j) { jobs.delete(m.id); j.resolve(m); }
     };
-    w.onerror = (e) => { e.preventDefault(); dropWorker("worker error"); reject(new Error("worker error")); };
+    w.onerror = (e) => { e.preventDefault(); if (worker === w) dropWorker("worker error"); reject(new Error("worker error")); };
     w.postMessage({ type: "init" });
+    // a download that stalls must not leave the app waiting for ever
+    const timer = setTimeout(() => { if (worker === w) dropWorker("worker timeout"); reject(new Error("worker error")); }, INIT_TIMEOUT);
+    w.addEventListener("message", (ev) => { if (ev.data && ev.data.type === "ready") clearTimeout(timer); });
+    w.addEventListener("error", () => clearTimeout(timer));
   });
   ready.catch(() => { ready = null; });
   return ready;
@@ -152,9 +175,11 @@ function ensureWorker() {
 async function scanJob(msg, transfer) {
   await ensureWorker();
   return new Promise((resolve, reject) => {
-    const id = ++jobSeq;
-    jobs.set(id, { resolve, reject });
-    worker.postMessage(Object.assign({ id }, msg), transfer || []);
+    const id = ++jobSeq, w = worker;
+    // a worker that stops answering is replaced (the next job starts a new one)
+    const timer = setTimeout(() => { if (jobs.has(id) && worker === w) dropWorker("worker timeout"); }, JOB_TIMEOUT[msg.type] || 15000);
+    jobs.set(id, { resolve: (v) => { clearTimeout(timer); resolve(v); }, reject: (e) => { clearTimeout(timer); reject(e); } });
+    w.postMessage(Object.assign({ id }, msg), transfer || []);
   });
 }
 
@@ -185,7 +210,9 @@ async function startCamera() {
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) { setStatus("err_unsupported", "error"); return; }
   cam.starting = true;
   cam.wanted = true;
-  const session = ++cam.session;
+  let session = ++cam.session;
+  const done = () => { if (cam.startOwner === session) { cam.startOwner = 0; cam.starting = false; el.start.disabled = false; } };
+  cam.startOwner = session;
   setStatus("status_starting");
   el.start.disabled = true;
   ensureWorker().catch(() => {});          // load the decoder while the permission prompt is open
@@ -194,29 +221,44 @@ async function startCamera() {
       audio: false,
       video: { facingMode: { ideal: cam.facing }, width: { ideal: 1920 }, height: { ideal: 1080 } },
     });
-    if (session !== cam.session || !cam.wanted) { stream.getTracks().forEach((t) => t.stop()); return; }
+    if (!cam.wanted || document.hidden) { stream.getTracks().forEach((t) => t.stop()); return; }
+    // The page was hidden and shown again while the permission prompt was open: the camera is
+    // still wanted, so this stream is used.
+    if (session !== cam.session) { session = ++cam.session; cam.startOwner = session; }
     cam.stream = stream;
     cam.track = stream.getVideoTracks()[0];
     cam.track.addEventListener("ended", () => { if (cam.stream === stream) stopCamera(); });
     el.video.srcObject = stream;
-    await el.video.play();
-    cam.scanning = true; cam.paused = false; cam.misses = 0;
+    // a camera that never delivers a picture must not leave the app at "starting"
+    let timer = 0;
+    await Promise.race([el.video.play(), new Promise((resolve, reject) => {
+      timer = setTimeout(() => reject(new DOMException("no picture", "NotReadableError")), PLAY_TIMEOUT);
+    })]).finally(() => clearTimeout(timer));
+    if (session !== cam.session) return;
+    cam.scanning = true; cam.misses = 0; cam.failures = 0;
+    cam.paused = !!document.querySelector("dialog[open]");      // a result is still on the screen
     el.body.classList.add("scanning");
     el.placeholder.hidden = true; el.hud.hidden = false; el.reticle.hidden = false; el.hint.hidden = false;
     coverPage();
     el.stop.focus({ preventScroll: true });       // the start button is hidden now
     setupControls();
     requestWake();
+    // The camera is on: the stop button works from here, also while the decoder is still loading.
+    done();
     await ensureWorker();
+    if (session !== cam.session || !cam.scanning) return;       // stopped in the meantime
     setStatus("status_scanning");
     loop();
   } catch (err) {
+    if (session !== cam.session) return;      // stopped or hidden in the meantime: not an error of the camera
     releaseStream();
     cam.wanted = false;
     setStatus(err && err.message === "worker error" ? "err_engine" : (err && err.name ? cameraError(err) : "err_engine"), "error");
   } finally {
-    cam.starting = false;
-    el.start.disabled = false;
+    done();
+    // The page was hidden and shown again (or the camera switched) while this start was under way:
+    // that start was dropped, the camera is still wanted.
+    if (session !== cam.session && cam.wanted && !cam.scanning && !cam.starting && !document.hidden) startCamera();
   }
 }
 
@@ -329,6 +371,7 @@ async function tick() {
     msg.type = "frame";
     msg.deep = deep;
     const res = await scanJob(msg, transfer);
+    cam.failures = 0;                    // only failures in a row count
     if (session !== cam.session || !cam.scanning) return;
     if (res.error === "size" || res.w !== w || res.h !== h) cam.bitmapOk = false;   // the browser ignored the crop / resize: use the canvas path
     if (res.results.length && res.w === w && res.h === h) {
@@ -421,17 +464,22 @@ async function scanImage(blob) {
   setStatus("status_image");
   let source = null, url = "";
   try {
+    // The size is read first, through an <img> (which does not decode the pixels yet): a small file
+    // can hold a picture of hundreds of megapixels, and decoding that takes gigabytes of memory.
+    url = URL.createObjectURL(blob);
+    const img = await new Promise((resolve, reject) => {
+      const im = new Image();
+      im.onload = () => resolve(im); im.onerror = reject; im.src = url;
+    });
+    if (img.naturalWidth * img.naturalHeight > IMAGE_MAX_PIXELS) { setStatus("err_image", "error"); return; }
     try {
       source = await createImageBitmap(blob);
     } catch (e) {
-      url = URL.createObjectURL(blob);
-      source = await new Promise((resolve, reject) => {
-        const im = new Image();
-        im.onload = () => resolve(im); im.onerror = reject; im.src = url;
-      });
+      source = img;
     }
     const sw = source.width || source.naturalWidth, sh = source.height || source.naturalHeight;
     if (!sw || !sh) throw new Error("empty image");
+    const began = performance.now();
     const c = document.createElement("canvas");
     const g = c.getContext("2d", { willReadFrequently: true });
     // a part of the picture, reduced to at most 4 megapixels, through the decoder
@@ -455,6 +503,7 @@ async function scanImage(blob) {
         const found = new Map();
         for (let ty = 0; ty < ny; ty++) {
           for (let tx = 0; tx < nx; tx++) {
+            if (performance.now() - began > STILL_BUDGET) break;      // a picture full of square patterns: give up in time
             const x0 = nx > 1 ? Math.round(tx * (sw - tw) / (nx - 1)) : 0, y0 = ny > 1 ? Math.round(ty * (sh - th) / (ny - 1)) : 0;
             const part = await look(x0, y0, tw, th, true);
             for (const r of part.results) if (!found.has(r.text)) found.set(r.text, r);
@@ -567,8 +616,11 @@ el.dlgResult.addEventListener("close", () => {
 
 // ---------------------------------------------------------------- history and settings
 function remember(text) {
+  loadSettings();
   if (!settings.history) return;
-  const safe = forHistory(text);                  // a Wi-Fi password is not kept
+  const safe = forHistory(text);                  // a Wi-Fi password is not kept, one-time-password secrets not at all
+  if (!safe) return;
+  loadHistory();
   const t = safe.length > TEXT_MAX ? safe.slice(0, TEXT_MAX) : safe;
   history = history.filter((x) => x && x.t !== t);
   history.unshift({ t, ts: Date.now() });
@@ -595,17 +647,25 @@ function renderHistory() {
   el.hisClear.hidden = history.length === 0;
 }
 
-el.history.addEventListener("click", () => { renderHistory(); openDialog(el.dlgHistory); });
+el.history.addEventListener("click", () => { loadHistory(); renderHistory(); openDialog(el.dlgHistory); });
 el.hisClear.addEventListener("click", () => { history = []; store.set("fqr.history", history); renderHistory(); });
 el.settings.addEventListener("click", () => openDialog(el.dlgSettings));
 for (const [box, key] of [[el.setContinuous, "continuous"], [el.setVibrate, "vibrate"], [el.setHistory, "history"]]) {
   box.checked = !!settings[key];
   box.addEventListener("change", () => {
+    loadSettings();                               // keep what another tab changed
     settings[key] = box.checked;
     store.set("fqr.settings", settings);
     if (key === "history" && !box.checked) { history = []; store.set("fqr.history", history); }
   });
 }
+window.addEventListener("storage", (e) => {
+  if (e.key !== null && e.key !== "fqr.settings" && e.key !== "fqr.history") return;
+  loadSettings();
+  loadHistory();
+  el.setContinuous.checked = settings.continuous; el.setVibrate.checked = settings.vibrate; el.setHistory.checked = settings.history;
+  if (el.dlgHistory.open) renderHistory();
+});
 
 // ---------------------------------------------------------------- controls
 el.start.addEventListener("click", startCamera);
@@ -692,15 +752,17 @@ if ("serviceWorker" in navigator && window.isSecureContext) {
       // A page that was already controlled is reloaded when a new version takes over
       // (the person asked for the update). The first visit is not: there the worker
       // only starts to control the page, which must not interrupt anything.
-      let controlled = !!navigator.serviceWorker.controller, reloading = false;
+      let controlled = !!navigator.serviceWorker.controller, reloading = false, asked = false;
+      const reload = () => { if (!reloading) { reloading = true; location.reload(); } };
       navigator.serviceWorker.addEventListener("controllerchange", () => {
         if (!controlled) { controlled = true; return; }
-        if (reloading || cam.scanning || cam.starting) return;
-        reloading = true;
-        location.reload();
+        // The update was asked for here, or nothing is going on: reload. Otherwise (it was started
+        // in another tab while this one is scanning or showing a result) offer the reload.
+        if (asked || !(cam.scanning || cam.starting || document.querySelector("dialog[open]"))) reload();
+        else toast(T.update_available, { label: T.reload, run: reload });
       });
       const reg = await navigator.serviceWorker.register(BASE + "sw.js", { scope: BASE });
-      const offerUpdate = (sw) => toast(T.update_available, { label: T.reload, run: () => sw.postMessage({ type: "SKIP_WAITING" }) });
+      const offerUpdate = (sw) => toast(T.update_available, { label: T.reload, run: () => { asked = true; sw.postMessage({ type: "SKIP_WAITING" }); } });
       if (reg.waiting && navigator.serviceWorker.controller) offerUpdate(reg.waiting);
       reg.addEventListener("updatefound", () => {
         const sw = reg.installing;

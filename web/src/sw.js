@@ -18,8 +18,11 @@ function hasSimd() {
 }
 
 self.addEventListener("install", (event) => {
-  // the decoder build that this browser will use is cached with the shell
-  event.waitUntil(caches.open(CACHE).then((cache) => cache.addAll(SHELL.concat(DECODER[hasSimd() ? 0 : 1]))));
+  // The decoder build that this browser will use is cached with the shell. "reload" bypasses the
+  // HTTP cache: the host lets files be reused for ten minutes, and an update that is installed
+  // within that time would otherwise be filled with the files of the previous build.
+  event.waitUntil(caches.open(CACHE).then((cache) =>
+    cache.addAll(SHELL.concat(DECODER[hasSimd() ? 0 : 1]).map((u) => new Request(u, { cache: "reload" })))));
 });
 
 self.addEventListener("activate", (event) => {
@@ -51,10 +54,12 @@ self.addEventListener("fetch", (event) => {
       return res;
     } catch (err) {
       if (req.mode === "navigate") {
-        // offline: ".../en/index.html" is the cached ".../en/"; anything else falls back to the start page
+        // offline: ".../en/index.html" is the cached ".../en/"; anything else goes to the start page
+        // (a redirect, so that the relative addresses in the page stay right)
         const dir = url.href.replace(/[?#].*$/, "").replace(/index\.html$/, "");
-        const page = (await cache.match(dir)) || (await cache.match(self.registration.scope));
+        const page = await cache.match(dir);
         if (page) return page;
+        if (await cache.match(self.registration.scope)) return Response.redirect(self.registration.scope, 302);
       }
       throw err;
     }
