@@ -328,17 +328,39 @@ struct BitReader {
     }
 };
 
-bool parseBitStream(const uint8_t* data, int len, int ver, Decoded& out) {
+// In FNC1 mode '%' in alphanumeric data stands for the separator GS and "%%"
+// for a literal '%'.
+void appendAlnum(std::string& s, const std::string& t, bool fnc1) {
+    if (!fnc1) { s += t; return; }
+    for (size_t i = 0; i < t.size(); i++) {
+        if (t[i] != '%') s += t[i];
+        else if (i + 1 < t.size() && t[i + 1] == '%') { s += '%'; i++; }
+        else s += (char)0x1D;
+    }
+}
+
+// Parses the data bit stream. padOk reports whether everything after the
+// terminator is padding as encoders write it (see below).
+// A wrong codeword that slipped through error correction almost never has it.
+bool parseBitStream(const uint8_t* data, int len, int ver, Decoded& out, bool& padOk) {
     static const char ALNUM[] = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:";
     BitReader br{data, len * 8};
     int vc = ver <= 9 ? 0 : (ver <= 26 ? 1 : 2);
     std::string& s = out.bytes;
     s.clear();
+    out.segs.clear();
+    out.fnc1 = 0;
+    padOk = true;
     bool sawSegment = false;
+    auto seg = [&](int mode, size_t start) {
+        out.segs.push_back(Segment{mode, out.eci, (int)start, (int)(s.size() - start)});
+        sawSegment = true;
+    };
     for (;;) {
         if (br.left() < 4) break;
         int mode = br.get(4);
         if (mode == 0) break;
+        const size_t start = s.size();
         switch (mode) {
             case 1: {  // numeric
                 static const int cb[3] = {10, 12, 14};
@@ -365,28 +387,30 @@ bool parseBitStream(const uint8_t* data, int len, int ver, Decoded& out) {
                     if (v >= 10) return false;
                     s += (char)('0' + v);
                 }
-                sawSegment = true;
+                seg(1, start);
                 break;
             }
             case 2: {  // alphanumeric
                 static const int cb[3] = {9, 11, 13};
                 if (br.left() < cb[vc]) return false;
                 int n = br.get(cb[vc]);
+                std::string t;
                 while (n >= 2) {
                     if (br.left() < 11) return false;
                     int v = br.get(11);
                     if (v >= 45 * 45) return false;
-                    s += ALNUM[v / 45];
-                    s += ALNUM[v % 45];
+                    t += ALNUM[v / 45];
+                    t += ALNUM[v % 45];
                     n -= 2;
                 }
                 if (n == 1) {
                     if (br.left() < 6) return false;
                     int v = br.get(6);
                     if (v >= 45) return false;
-                    s += ALNUM[v];
+                    t += ALNUM[v];
                 }
-                sawSegment = true;
+                appendAlnum(s, t, out.fnc1 != 0);
+                seg(2, start);
                 break;
             }
             case 4: {  // byte
@@ -395,7 +419,7 @@ bool parseBitStream(const uint8_t* data, int len, int ver, Decoded& out) {
                 int n = br.get(cb[vc]);
                 if (br.left() < n * 8) return false;
                 for (int i = 0; i < n; i++) s += (char)br.get(8);
-                sawSegment = true;
+                seg(4, start);
                 break;
             }
             case 8: {  // kanji (Shift-JIS)
@@ -410,7 +434,7 @@ bool parseBitStream(const uint8_t* data, int len, int ver, Decoded& out) {
                     s += (char)(c >> 8);
                     s += (char)(c & 0xFF);
                 }
-                sawSegment = true;
+                seg(8, start);
                 break;
             }
             case 7: {  // ECI
@@ -433,15 +457,33 @@ bool parseBitStream(const uint8_t* data, int len, int ver, Decoded& out) {
                 if (br.left() < 16) return false;
                 br.get(16);
                 break;
-            case 5:  // FNC1 first position
+            case 5:  // FNC1 first position (GS1)
+                out.fnc1 = 1;
                 break;
-            case 9:  // FNC1 second position
+            case 9:  // FNC1 second position: application indicator follows
                 if (br.left() < 8) return false;
                 br.get(8);
+                out.fnc1 = 2;
                 break;
             default:
                 return false;
         }
+    }
+    // padding after the terminator: zero bits to the byte boundary, then the
+    // pad codewords. Zero bytes ahead of them are accepted as well (segno
+    // writes one when the terminator ends on a byte boundary; some encoders
+    // pad with zeros only).
+    {
+        bool ok = true;
+        while (br.left() > 0 && (br.pos & 7)) ok &= br.get(1) == 0;
+        int k = -1;  // index of the pad codeword, -1 while still in the zero bytes
+        while (br.left() >= 8) {
+            const int v = br.get(8);
+            if (k < 0 && v == 0) continue;
+            k++;
+            ok &= v == ((k & 1) ? 0x11 : 0xEC);
+        }
+        padOk = ok;
     }
     return sawSegment && !s.empty();
 }
@@ -452,7 +494,10 @@ bool parseMicroStream(const uint8_t* data, int nbits, int m, Decoded& out) {
     BitReader br{data, nbits};
     std::string& s = out.bytes;
     s.clear();
+    out.segs.clear();
+    out.fnc1 = 0;
     for (;;) {
+        const size_t start = s.size();
         int mode = 0;
         if (m > 1) {
             if (br.left() < m - 1) break;
@@ -510,6 +555,7 @@ bool parseMicroStream(const uint8_t* data, int nbits, int m, Decoded& out) {
                 s += (char)(c >> 8); s += (char)(c & 0xFF);
             }
         }
+        out.segs.push_back(Segment{1 << mode, -1, (int)start, (int)(s.size() - start)});
     }
     return !s.empty();
 }
@@ -660,6 +706,7 @@ bool decodeSoftMatrix(const float* soft, const VersionInfo& vi, int fmt5, Decode
     float brel[255];
     int order[255], eras[72];
     int corrected = 0;
+    int minSpare = 99;  // unused check symbols of the weakest block
     for (int j = 0; j < nb; j++) {
         int dlen = shortData + (j >= numShort ? 1 : 0);
         int n = dlen + ecc;
@@ -680,7 +727,9 @@ bool decodeSoftMatrix(const float* soft, const VersionInfo& vi, int fmt5, Decode
         }
         memcpy(work, blk, n);
         int r = rsDecode(work, n, ecc, nullptr, 0, 0);
+        int spare = ecc - 2 * r;
         if (r < 0) {
+            spare = 3;  // the erasure attempts below always keep three
             // errors-and-erasures: declare the least reliable codewords erased
             for (int i = 0; i < n; i++) order[i] = i;
             std::sort(order, order + n, [&](int a, int b) { return brel[a] < brel[b]; });
@@ -697,11 +746,20 @@ bool decodeSoftMatrix(const float* soft, const VersionInfo& vi, int fmt5, Decode
         }
         if (r < 0) return false;
         corrected += r;
+        if (spare < minSpare) minSpare = spare;
         data.insert(data.end(), work, work + dlen);
     }
     out.corrected = corrected;
     out.eci = -1;
-    return parseBitStream(data.data(), (int)data.size(), ver, out);
+    bool padOk = true;
+    if (!parseBitStream(data.data(), (int)data.size(), ver, out, padOk)) return false;
+    // A block corrected right up to its capacity leaves at most one check
+    // symbol to tell a wrong codeword from the right one (about one in a
+    // million garbage words passes for the short blocks of versions 1-2, and
+    // the scanner makes many attempts per image). Such a result must at least
+    // carry valid padding.
+    if (minSpare < 2 && !padOk) return false;
+    return true;
 }
 
 } // namespace fqr

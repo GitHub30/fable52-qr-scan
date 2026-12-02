@@ -746,6 +746,32 @@ void normalizeSamples(const std::vector<float>& v, int N, std::vector<float>& z)
     }
 }
 
+// A hard shadow across the symbol: the local black / white levels of
+// normalizeSamples mix both sides of its edge. A grey-level closing of the
+// samples follows the white level and keeps a step edge where it is, so
+// dividing by it takes the shadow out. Returns false and leaves the samples
+// alone when the white level is even. negative: the samples come from the
+// negative image, where the shadow scales 255 - v instead of v.
+bool flattenShadow(std::vector<float>& v, int N, bool negative) {
+    if (N < 21) return false;
+    std::vector<float> lo, hi, cl, hi2;
+    minMaxFilter(v, N, 3, lo, hi);
+    minMaxFilter(hi, N, 3, cl, hi2);  // cl: closing = white level
+    for (float& x : cl) x = std::max(negative ? 255.0f - x : x, 2.0f);
+    std::vector<float> srt(cl);
+    const size_t n = srt.size();
+    std::nth_element(srt.begin(), srt.begin() + n / 10, srt.end());
+    const float p10 = srt[n / 10];
+    std::nth_element(srt.begin(), srt.begin() + n * 9 / 10, srt.end());
+    const float p90 = srt[n * 9 / 10];
+    if (p90 < 1.3f * p10) return false;
+    if (negative)
+        for (size_t i = 0; i < n; i++) v[i] = 255.0f - (255.0f - v[i]) * (p90 / cl[i]);
+    else
+        for (size_t i = 0; i < n; i++) v[i] *= p90 / cl[i];
+    return true;
+}
+
 // Locate every alignment pattern starting from the global homography. Nodes
 // are visited row by row and predicted from already located neighbours, so
 // smooth deviations from the homography are followed across the symbol.
@@ -1330,6 +1356,8 @@ bool decodeSoft(const std::vector<float>& soft, const VersionInfo& vi, bool tryM
         if (decodeSoftMatrix(soft.data(), vi, fmt[i], dec)) {
             res.bytes = dec.bytes;
             res.eci = dec.eci;
+            res.fnc1 = dec.fnc1;
+            res.segments = dec.segs;
             res.version = vi.version;
             res.ecLevel = "LMQH"[eclFromFormat(fmt[i])];
             res.mask = fmt[i] & 7;
@@ -2095,6 +2123,8 @@ struct Ctx {
     float noise = 0;            // estimated sensor noise sigma of the input
     std::vector<FitEntry> microCand;  // finders to try as Micro QR symbols
     bool lastPlausible = true;  // did the last tryVersion pass the function pattern check?
+    float detNoise = -1;        // noise of the current detection image if it is not derived from c.noise
+    bool negative = false;      // im is the negative of the input image
     bool allowPairs = false;    // also try symbols with a hidden finder (second pass)
     bool trace = false;
     // tiny symbols (see runTiny): small finder candidates of all passes, and the fitted ones
@@ -2371,10 +2401,18 @@ bool tryVersion(Ctx& c, P2 tl, P2 tr, P2 bl, P2 br, int ver, bool directOnly, Re
         sampleGrid(im, H, N, msPx, samples);
         normalizeSamples(samples, N, z);
         if (decodeDirect(z, vi, res)) return finish("direct");
+        if (flattenShadow(samples, N, c.negative)) {
+            normalizeSamples(samples, N, z);
+            if (decodeDirect(z, vi, res)) return finish("direct, shadow removed");
+        }
         if (ver >= 7 && !directOnly && buildMesh(im, H, vi, mesh)) {
             sampleGrid(im, H, N, msPx, samples, &mesh);
             normalizeSamples(samples, N, z);
             if (decodeDirect(z, vi, res)) return finish("mesh");
+            if (flattenShadow(samples, N, c.negative)) {
+                normalizeSamples(samples, N, z);
+                if (decodeDirect(z, vi, res)) return finish("mesh, shadow removed");
+            }
         }
     }
     if (directOnly) return false;
@@ -2408,6 +2446,13 @@ bool tryVersion(Ctx& c, P2 tl, P2 tr, P2 bl, P2 br, int ver, bool directOnly, Re
         }
     }
     if (decodeDirect(z, vi, res)) return finish("refined");
+    {  // the later stages keep the plain samples: the closing is too rough for the blur model
+        std::vector<float> flat(samples), zf;
+        if (flattenShadow(flat, N, c.negative)) {
+            normalizeSamples(flat, N, zf);
+            if (decodeDirect(zf, vi, res)) return finish("refined, shadow removed");
+        }
+    }
     std::vector<float> zcal;
     Calib cal = calibrate(samples, vi, zcal);
     TRACE("  v%d calib ok %d sigma %.2f residual %.3f\n", ver, cal.ok, cal.sigma, cal.residual);
@@ -2749,32 +2794,59 @@ bool tryPair(Ctx& c, const std::vector<Finder>& fs, std::vector<FitEntry>& fits,
 // patterns along the two outer edges select rotation and size.
 bool tryMicro(Ctx& c, const FitEntry& f, Result& res) {
     const Img& im = c.im;
-    struct Cand { float score; int rot, m; };
-    Cand cand[16];
+    struct Cand { float score; int rot, m, mir; };
+    Cand cand[32];
     int nc = 0;
     const float msPx = 0.5f * (std::hypot(f.au.x, f.au.y) + std::hypot(f.av.x, f.av.y));
-    auto quad = [&](int rot, int N, float q[8]) {
+    auto quad = [&](int rot, int mir, int N, float q[8]) {
         P2 u = f.au, v = f.av;
         if (u.x * v.y - u.y * v.x < 0) v = P2{-v.x, -v.y};  // right-handed frame
         for (int r = 0; r < rot; r++) { P2 t = u; u = v; v = P2{-t.x, -t.y}; }
+        if (mir) std::swap(u, v);  // mirrored symbol: module x runs along the other axis
         const float cx[4] = {0, (float)N, (float)N, 0}, cy[4] = {0, 0, (float)N, (float)N};
         for (int i = 0; i < 4; i++) {
             q[2 * i] = f.c.x + (cx[i] - 3.5f) * u.x + (cy[i] - 3.5f) * v.x;
             q[2 * i + 1] = f.c.y + (cx[i] - 3.5f) * u.y + (cy[i] - 3.5f) * v.y;
         }
     };
-    for (int rot = 0; rot < 4; rot++)
-        for (int m = 1; m <= 4; m++) {
-            const VersionInfo& vi = versionInfo(40 + m);
-            const TPts& tp = templatePts(40 + m);
-            float q[8];
-            Homog H;
-            quad(rot, vi.size, q);
-            if (!quadToHomog(q, vi.size, H)) continue;
-            float timing = templateScore(im, H, tp.tx.data(), tp.ty.data(), tp.tt.data(), nullptr, (int)tp.tx.size(), 1);
-            if (timing < 0.45f) continue;
-            cand[nc++] = {funcScore(im, H, tp, 1) + 0.5f * timing, rot, m};
+    // A Micro QR symbol stands alone: the ring of modules around it is light.
+    // (A finder that belongs to a regular symbol has data there, and its
+    // neighbourhood can imitate a short timing pattern by chance.)
+    auto quietRing = [&](const Homog& H, int N) {
+        float dark = 0, light = 0, x, y;
+        for (int k = -1; k <= 1; k++) {  // finder core and its light ring give the two levels
+            H.map(3.5f + k, 3.5f, x, y); dark += bil(im, x, y);
+            H.map(3.5f, 3.5f + k, x, y); dark += bil(im, x, y);
+            H.map(3.5f + 2 * k, 1.5f, x, y); light += bil(im, x, y);
+            H.map(1.5f, 3.5f + 2 * k, x, y); light += bil(im, x, y);
         }
+        const float thr = (dark + light) / 12.0f;
+        int n = 0, bad = 0;
+        for (int i = -1; i <= N; i++) {
+            const float px[4] = {i + 0.5f, i + 0.5f, -0.5f, N + 0.5f}, py[4] = {-0.5f, N + 0.5f, i + 0.5f, i + 0.5f};
+            for (int k = 0; k < 4; k++) {
+                H.map(px[k], py[k], x, y);
+                n++;
+                bad += bil(im, x, y) < thr;
+            }
+        }
+        return bad * 5 <= n;  // at most 20% dark samples
+    };
+    for (int mir = 0; mir < 2; mir++)
+        for (int rot = 0; rot < 4; rot++)
+            for (int m = 1; m <= 4; m++) {
+                const VersionInfo& vi = versionInfo(40 + m);
+                const TPts& tp = templatePts(40 + m);
+                float q[8];
+                Homog H;
+                quad(rot, mir, vi.size, q);
+                if (!quadToHomog(q, vi.size, H)) continue;
+                float timing =
+                    templateScore(im, H, tp.tx.data(), tp.ty.data(), tp.tt.data(), nullptr, (int)tp.tx.size(), 1);
+                if (timing < 0.45f || !quietRing(H, vi.size)) continue;
+                // non-mirrored readings first when the scores are close
+                cand[nc++] = {funcScore(im, H, tp, 1) + 0.5f * timing - 0.02f * mir, rot, m, mir};
+            }
     for (int i = 1; i < nc; i++)
         for (int j = i; j > 0 && cand[j].score > cand[j - 1].score; j--) std::swap(cand[j], cand[j - 1]);
     TRACE(" micro: %d candidates, best rot %d M%d score %.2f\n", nc, nc ? cand[0].rot : -1, nc ? cand[0].m : 0, nc ? cand[0].score : 0.0f);
@@ -2785,7 +2857,7 @@ bool tryMicro(Ctx& c, const FitEntry& f, Result& res) {
         const int N = vi.size;
         float q[8];
         Homog H;
-        quad(cand[i].rot, N, q);
+        quad(cand[i].rot, cand[i].mir, N, q);
         for (int pass = 0; pass < 2; pass++) {
             if (pass == 1) {
                 if (i >= 4) break;  // refinement only for the best hypotheses
@@ -2801,11 +2873,13 @@ bool tryMicro(Ctx& c, const FitEntry& f, Result& res) {
             if (decodeMicroSoft(soft.data(), vi, dec, sym, mask)) {
                 res.bytes = dec.bytes;
                 res.eci = -1;
+                res.fnc1 = 0;
+                res.segments = dec.segs;
                 res.version = cand[i].m;
                 res.micro = true;
                 res.ecLevel = "-LMLMLMQ"[sym];
                 res.mask = mask;
-                res.mirrored = false;
+                res.mirrored = cand[i].mir != 0;
                 res.framesUsed = 1;
                 memcpy(res.corners, q, sizeof(q));
                 TRACE("  micro M%d decoded\n", cand[i].m);
@@ -2903,6 +2977,7 @@ bool scanAt(Ctx& c, const Img& det, float scale, int binMode, std::vector<Result
         // third after the 3x3 smoothing
         float dn = c.noise * std::min(1.0f, scale);
         if (scale == 1.0f && det.d != c.im.d) dn *= 0.4f;
+        if (c.detNoise >= 0) dn = c.detNoise;
         if (binMode == 0) binarize(det, bin, dn);
         else binarizeMean(det, bin, binMode);
         tBin = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -3414,8 +3489,12 @@ bool runTiny(Ctx& c, std::vector<Result>& results, bool last = false) {
     return stop;
 }
 
+// stage 0: the whole search. Stages 1 and 2 are the two cheap passes on the
+// negative image (`im` is the negative then): 1 the plain pass, 2 the
+// contrast-normalised one.
 void scanCore(const Img& im, const Options& opt, std::vector<Result>& results,
-              std::vector<Collected>* collect, bool pass1Only) {
+              std::vector<Collected>* collect, int stage) {
+    const bool pass1Only = stage != 0;
     results.clear();
     // also rejects negative sizes and rows that overlap (stride < width)
     if (!im.d || im.w < 21 || im.h < 21 || im.stride < im.w) return;
@@ -3429,6 +3508,7 @@ void scanCore(const Img& im, const Options& opt, std::vector<Result>& results,
     c.blindSolves = opt.effort >= 2 ? 3 : 1;
     c.trace = getenv("FQR_TRACE") != nullptr;
     c.allowPairs = true;
+    c.negative = pass1Only;
     if (pass1Only && opt.effort == 0) {  // negative image in fast mode: plain attempts only
         c.heavyBudget = c.heavyBudgetInit = 0;
         c.allowPairs = false;
@@ -3473,6 +3553,39 @@ void scanCore(const Img& im, const Options& opt, std::vector<Result>& results,
     auto pixels = [&](int k) { return (double)lv[k].w * lv[k].h; };
     auto done = [&]() { return !results.empty(); };
 
+    // Low contrast and hard shadows: detection on copies that are divided by
+    // their white level (which takes out shadows and uneven lighting) and then
+    // brought to one local contrast. Decoding still samples `im`. Returns true
+    // when the search is over.
+    auto normalisedPass = [&]() -> bool {
+        int kb = 0;
+        while (kb + 1 < nl && pixels(kb) > 6e5) kb++;
+        Buf nrm, flat, white;
+        for (int k = nl - 1; k >= kb && !done(); k--) {
+            if (std::min(lv[k].w, lv[k].h) < 100) continue;
+            const float nk = noise / (float)(1 << k);  // noise left at this level
+            const float smin = std::max(5.0f, 6.0f * nk);
+            // white level from the next coarser level where there is one
+            const int sh = k + 1 < nl ? 1 : 0;
+            closeGray(lv[k + sh], sh ? 4 : 8, white.d);
+            white.w = lv[k + sh].w; white.h = lv[k + sh].h;
+            flatField(lv[k], white.img(), sh, c.negative, flat.d);
+            flat.w = lv[k].w; flat.h = lv[k].h;
+            normalizeContrast(flat.img(), 14, smin, nrm.d);
+            nrm.w = lv[k].w; nrm.h = lv[k].h;
+            c.detNoise = 50.0f * nk / smin;
+            const bool stop = scanAt(c, nrm.img(), 1.0f / (1 << k), 0, results);
+            c.detNoise = -1;
+            if (stop) return true;
+        }
+        runMicro(c, results);
+        return false;
+    };
+    if (stage == 2) {
+        normalisedPass();
+        return;
+    }
+
     // Pass 1: plain run-length detection, coarse to fine.
     int lastHit = -1;  // finest level that produced a new symbol
     size_t seen = 0;
@@ -3501,23 +3614,31 @@ void scanCore(const Img& im, const Options& opt, std::vector<Result>& results,
     runMicro(c, results);
     // tiny modules: the small candidates of this pass (also on the negative image)
     if (opt.effort >= 1 && (!done() || opt.multi) && runTiny(c, results)) return;
-    if (pass1Only) return;
-    // Light-on-dark symbols: one plain detection pass on the negative image.
-    if (opt.tryInvert && !done()) {
-        std::vector<uint8_t> neg((size_t)im.w * im.h);
-        for (int y = 0; y < im.h; y++) {
-            const uint8_t* p = im.d + (size_t)y * im.stride;
-            uint8_t* o = neg.data() + (size_t)y * im.w;
-            for (int x = 0; x < im.w; x++) o[x] = (uint8_t)(255 - p[x]);
+    if (stage == 1) return;
+    // Light-on-dark symbols: the cheap passes on the negative image.
+    std::vector<uint8_t> neg;
+    auto negativePass = [&](int st) {
+        if (neg.empty()) {
+            neg.resize((size_t)im.w * im.h);
+            for (int y = 0; y < im.h; y++) {
+                const uint8_t* p = im.d + (size_t)y * im.stride;
+                uint8_t* o = neg.data() + (size_t)y * im.w;
+                for (int x = 0; x < im.w; x++) o[x] = (uint8_t)(255 - p[x]);
+            }
         }
         std::vector<Result> inv;
-        scanCore(Img{neg.data(), im.w, im.h, im.w}, opt, inv, nullptr, true);
+        scanCore(Img{neg.data(), im.w, im.h, im.w}, opt, inv, nullptr, st);
         for (Result& r : inv) {
             r.inverted = true;
             bool dup = false;
             for (const Result& o : results) dup |= sameSymbol(o, r);
             if (!dup) results.push_back(std::move(r));
         }
+    };
+    if (opt.tryInvert && !done()) negativePass(1);
+    if (opt.effort >= 2 && !done()) {
+        if (normalisedPass()) return;
+        if (opt.tryInvert && !done()) negativePass(2);
     }
     if (done() || opt.effort <= 0) return;
 
@@ -3556,7 +3677,7 @@ void scanCore(const Img& im, const Options& opt, std::vector<Result>& results,
 
 void scanImpl(const Img& im, const Options& opt, std::vector<Result>& results,
               std::vector<Collected>* collect) {
-    scanCore(im, opt, results, collect, false);
+    scanCore(im, opt, results, collect, 0);
 }
 
 } // namespace
@@ -3708,6 +3829,19 @@ void fqr_info(const fqr_results* r, int index, int info[8], float corners[8]) {
         info[6] = x.inverted; info[7] = x.micro;
     }
     if (corners) memcpy(corners, x.corners, sizeof(x.corners));
+}
+int fqr_segments(const fqr_results* r, int index, int* out, int max_segments) {
+    if (!r || index < 0 || (size_t)index >= r->r.size()) return 0;
+    const std::vector<fqr::Segment>& sg = r->r[index].segments;
+    for (int i = 0; out && i < max_segments && i < (int)sg.size(); i++) {
+        out[4 * i] = sg[i].mode; out[4 * i + 1] = sg[i].eci;
+        out[4 * i + 2] = sg[i].offset; out[4 * i + 3] = sg[i].length;
+    }
+    return (int)sg.size();
+}
+int fqr_fnc1(const fqr_results* r, int index) {
+    if (!r || index < 0 || (size_t)index >= r->r.size()) return 0;
+    return r->r[index].fnc1;
 }
 void fqr_free(fqr_results* r) { delete r; }
 fqr_multiframe* fqr_mf_new(int effort, int multi) {

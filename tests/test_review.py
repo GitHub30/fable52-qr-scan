@@ -1,8 +1,70 @@
 """Regression tests for defects found by the adversarial review."""
 import ctypes, os, sys
 import numpy as np, segno
+from segno import consts, encoder as E
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "python"))
 import fqr
+
+ALNUM = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:"
+ERR = {"L": consts.ERROR_LEVEL_L, "M": consts.ERROR_LEVEL_M, "Q": consts.ERROR_LEVEL_Q, "H": consts.ERROR_LEVEL_H}
+
+
+class Bits(list):
+    """Raw data bit stream of a version 1-9 symbol."""
+
+    def put(self, val, n):
+        self.extend((val >> i) & 1 for i in reversed(range(n)))
+        return self
+
+    def alnum(self, t):
+        self.put(2, 4).put(len(t), 9)
+        for i in range(0, len(t) - 1, 2):
+            self.put(ALNUM.index(t[i]) * 45 + ALNUM.index(t[i + 1]), 11)
+        return self.put(ALNUM.index(t[-1]), 6) if len(t) % 2 else self
+
+    def byte(self, data):
+        self.put(4, 4).put(len(data), 8)
+        for c in data:
+            self.put(c, 8)
+        return self
+
+    def kanji(self, sjis):
+        self.put(8, 4).put(len(sjis) // 2, 8)
+        for i in range(0, len(sjis), 2):
+            c = (sjis[i] << 8) | sjis[i + 1]
+            c -= 0x8140 if c < 0xE040 else 0xC140
+            self.put((c >> 8) * 0xC0 + (c & 0xFF), 13)
+        return self
+
+
+def raw_symbol(version, error, bits, pad="iso"):
+    """Symbol matrix from raw data bits (built with segno's internals). pad: how the
+    space after the terminator is filled: iso (EC/11), segno (a zero byte first),
+    zero, or junk."""
+    cap = consts.SYMBOL_CAPACITY[version][ERR[error]]
+    b = list(bits) + [0] * min(cap - len(bits), 4)
+    b += [0] * (-len(b) % 8)
+    if pad == "segno":
+        b += [0] * min(8, cap - len(b))
+    k = 0
+    while len(b) < cap:
+        byte = {"zero": 0, "junk": (0x5A, 0xC3, 0x99, 0x3C)[k % 4]}.get(pad, (0xEC, 0x11)[k % 2])
+        b += [(byte >> i) & 1 for i in reversed(range(8))]
+        k += 1
+    buff = E.make_final_message(version, ERR[error], E.Buffer(b))
+    width = E.calc_matrix_size(version)
+    matrix = E.make_matrix(width, width)
+    E.add_finder_patterns(matrix, width, width)
+    E.add_alignment_patterns(matrix, width, width)
+    E.add_codewords(matrix, buff, version)
+    mask, matrix = E.find_and_apply_best_mask(matrix, width, width, None)
+    E.add_format_info(matrix, version, ERR[error], mask)
+    E.add_version_info(matrix, version)
+    return np.array(matrix, dtype=np.uint8)
+
+
+def draw(m, scale=4, border=4):
+    return (255 - 255 * np.kron(np.pad(m, border), np.ones((scale, scale), np.uint8))).astype(np.uint8)
 
 
 def qr(text, scale=4, border=4, micro=False, **kw):
@@ -78,6 +140,50 @@ def main():
         img = np.pad(qr(text, 4, micro=True, version="M4", **kw), 30, constant_values=255)
         r = fqr.scan(img)
         check(f"Micro QR M4 {text!r}", bool(r) and r[0].text == text and r[0].micro)
+
+    # 6. FNC1, Kanji and ECI: the payload bytes are exact and the text follows the segments
+    r = fqr.scan(draw(raw_symbol(3, "M", Bits().put(5, 4).alnum("0104912345123459%10AB%%1"))))
+    check("FNC1 in first position: % is the GS separator, %% a percent sign",
+          bool(r) and r[0].fnc1 == 1 and r[0].bytes == b"0104912345123459\x1d10AB%1", repr(r))
+    r = fqr.scan(draw(raw_symbol(2, "M", Bits().put(9, 4).put(37, 8).alnum("AB%C"))))
+    check("FNC1 in second position", bool(r) and r[0].fnc1 == 2 and r[0].bytes == b"AB\x1dC", repr(r))
+    r = fqr.scan(draw(raw_symbol(2, "M", Bits().alnum("50%"))))
+    check("without FNC1 a percent sign stays", bool(r) and r[0].fnc1 == 0 and r[0].bytes == b"50%", repr(r))
+    sj, u8 = "\u65e5\u672c\u8a9e".encode("shift_jis"), "\u00fc\u20ac".encode("utf-8")
+    r = fqr.scan(draw(raw_symbol(3, "M", Bits().kanji(sj).byte(u8).alnum("A1"))))
+    ok = bool(r) and r[0].bytes == sj + u8 + b"A1" and r[0].text == "\u65e5\u672c\u8a9e\u00fc\u20acA1"
+    ok = ok and [x[0] for x in r[0].segments] == [8, 4, 2] and r[0].segments[1][2:] == (len(sj), len(u8))
+    check("Kanji + UTF-8 byte + alphanumeric segments give one text", ok, repr(r))
+    r = fqr.scan(draw(raw_symbol(3, "M", Bits().put(7, 4).put(9, 8).byte("\u03b1\u03b2".encode("iso8859-7")))))
+    check("ECI 9 (ISO 8859-7) byte segment", bool(r) and r[0].eci == 9 and r[0].text == "\u03b1\u03b2", repr(r))
+    r = fqr.scan(draw(raw_symbol(2, "M", Bits().byte("caf\u00e9 au lait".encode("latin-1")))))
+    check("Latin-1 bytes without ECI are not taken for Shift-JIS", bool(r) and r[0].text == "caf\u00e9 au lait", repr(r))
+
+    # 7. A block corrected up to its capacity (version 1-L: three errors) is only
+    #    accepted with plausible padding; every padding encoders really write must pass.
+    def hurt(m, n):  # one wrong module in each of the first n codewords
+        m = m.copy()
+        for y in (20, 14, 10)[:n]:
+            m[y, 20] ^= 1
+        return m
+    payload = Bits().byte(b"padding")
+    for pad in ("iso", "segno", "zero"):
+        r = fqr.scan(draw(hurt(raw_symbol(1, "L", payload, pad), 3)))
+        check(f"three errors in version 1-L, {pad} padding", bool(r) and r[0].bytes == b"padding", repr(r))
+    r = fqr.scan(draw(hurt(raw_symbol(1, "L", payload, "junk"), 2)))
+    check("two errors, junk after the terminator: still read", bool(r) and r[0].bytes == b"padding", repr(r))
+    r = fqr.scan(draw(hurt(raw_symbol(1, "L", payload, "junk"), 3)))
+    check("three errors and junk padding: refused (cannot be told from a miscorrection)", r == [], repr(r))
+
+    # 8. Micro QR seen in a mirror and / or light on dark
+    for ver, text in (("M1", "12345"), ("M2", "ABC12"), ("M3", "fqr 3"), ("M4", "micro qr m4")):
+        base = np.pad(qr(text, 5, border=2, micro=True, version=ver), 25, constant_values=255)
+        for mir in (False, True):
+            for inv in (False, True):
+                img = np.ascontiguousarray(base[:, ::-1] if mir else base)
+                r = fqr.scan(255 - img if inv else img)
+                ok = bool(r) and r[0].text == text and r[0].micro and r[0].mirrored == mir and r[0].inverted == inv
+                check(f"Micro QR {ver} mirrored={mir} inverted={inv}", ok, repr(r))
 
     print("review regression tests:", "all ok" if not fails else f"{fails} FAILED")
     return 1 if fails else 0

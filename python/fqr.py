@@ -23,6 +23,8 @@ _lib.fqr_data.restype = _u8p
 _lib.fqr_data.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_int)]
 _lib.fqr_info.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_int * 8),
                           ctypes.POINTER(ctypes.c_float * 8)]
+_lib.fqr_segments.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_int), ctypes.c_int]
+_lib.fqr_fnc1.argtypes = [ctypes.c_void_p, ctypes.c_int]
 _lib.fqr_free.argtypes = [ctypes.c_void_p]
 _lib.fqr_mf_new.restype = ctypes.c_void_p
 _lib.fqr_mf_new.argtypes = [ctypes.c_int, ctypes.c_int]
@@ -32,17 +34,56 @@ _lib.fqr_mf_reset.argtypes = [ctypes.c_void_p]
 _lib.fqr_mf_free.argtypes = [ctypes.c_void_p]
 
 
+# ECI assignment number -> Python codec
+_ECI_CODEC = {1: "iso8859-1", 3: "iso8859-1", 4: "iso8859-2", 5: "iso8859-3", 6: "iso8859-4", 7: "iso8859-5",
+              8: "iso8859-6", 9: "iso8859-7", 10: "iso8859-8", 11: "iso8859-9", 12: "iso8859-10", 13: "iso8859-11",
+              15: "iso8859-13", 16: "iso8859-14", 17: "iso8859-15", 18: "iso8859-16", 20: "shift_jis", 21: "cp1250",
+              22: "cp1251", 23: "cp1252", 24: "cp1256", 25: "utf-16-be", 26: "utf-8", 27: "ascii", 28: "big5",
+              29: "gb18030", 30: "euc-kr", 899: "latin-1"}
+
+
+def _guess(b):
+    """Text of a byte-mode segment without ECI: UTF-8 if valid, else Shift-JIS or
+    ISO 8859-1 (the two defaults of the standard's editions), whichever fits."""
+    try:
+        return b.decode("utf-8")
+    except UnicodeDecodeError:
+        pass
+    # European text: accented letters (0xA0..0xFF) standing alone between ASCII
+    hi = [i for i, c in enumerate(b) if c >= 0x80]
+    latin = all(b[i] >= 0xA0 and (i + 1 == len(b) or b[i + 1] < 0x80) for i in hi)
+    if not latin:
+        try:
+            return b.decode("shift_jis")
+        except UnicodeDecodeError:
+            pass
+    return b.decode("latin-1")
+
+
 class Result:
-    __slots__ = ("bytes", "version", "ec_level", "mask", "mirrored", "inverted", "micro", "eci", "frames_used", "corners")
+    __slots__ = ("bytes", "version", "ec_level", "mask", "mirrored", "inverted", "micro", "eci", "frames_used",
+                 "corners", "segments", "fnc1")
 
     @property
     def text(self):
-        for enc in ("utf-8", "shift_jis", "latin-1"):
-            try:
-                return self.bytes.decode(enc)
-            except UnicodeDecodeError:
-                pass
-        return self.bytes.decode("latin-1")
+        """Payload as text. Each segment is decoded on its own: Kanji segments are
+        Shift-JIS, byte segments follow their ECI assignment if there is one and
+        are guessed otherwise (UTF-8, then Shift-JIS / ISO 8859-1). `bytes` holds
+        the exact payload."""
+        if not self.segments:
+            return _guess(self.bytes)
+        out = []
+        for mode, eci, off, n in self.segments:
+            b = self.bytes[off:off + n]
+            if mode == 8:
+                out.append(b.decode("shift_jis", "replace"))
+            elif mode in (1, 2):
+                out.append(b.decode("latin-1"))
+            elif eci in _ECI_CODEC:
+                out.append(b.decode(_ECI_CODEC[eci], "replace"))
+            else:
+                out.append(_guess(b))
+        return "".join(out)
 
     def __repr__(self):
         return f"<fqr.Result {'M' if self.micro else 'v'}{self.version}-{self.ec_level} {self.text!r}>"
@@ -88,6 +129,11 @@ def _collect(h):
             r.mirrored, r.eci, r.frames_used = bool(info[3]), info[4], info[5]
             r.inverted = bool(info[6])
             r.micro = bool(info[7])
+            nseg = _lib.fqr_segments(h, i, None, 0)
+            buf = (ctypes.c_int * (4 * max(nseg, 1)))()
+            _lib.fqr_segments(h, i, buf, nseg)
+            r.segments = [tuple(buf[4 * k:4 * k + 4]) for k in range(nseg)]
+            r.fnc1 = _lib.fqr_fnc1(h, i)
             r.corners = [(corners[2 * k], corners[2 * k + 1]) for k in range(4)]
             out.append(r)
     finally:

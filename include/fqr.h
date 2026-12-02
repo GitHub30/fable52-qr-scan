@@ -32,8 +32,19 @@ struct Options {
     bool micro = true;
 };
 
+// One data segment of the payload: bytes [offset, offset + length) of
+// Result::bytes. mode: 1 numeric, 2 alphanumeric, 4 byte, 8 Kanji (the bytes
+// are Shift-JIS). eci: ECI assignment in effect for the segment, -1 if none.
+struct Segment {
+    int mode = 0;
+    int eci = -1;
+    int offset = 0;
+    int length = 0;
+};
+
 struct Result {
-    std::string bytes;   // decoded payload (raw bytes; Kanji segments are Shift-JIS)
+    std::string bytes;   // decoded payload (raw bytes; Kanji segments are Shift-JIS). Symbols
+                         // with an empty payload are not reported.
     int version = 0;     // 1..40, or 1..4 (M1..M4) for Micro QR
     bool micro = false;  // Micro QR symbol
     char ecLevel = 'L';  // 'L','M','Q','H' ('-' for Micro QR M1: error detection only)
@@ -41,6 +52,9 @@ struct Result {
     bool mirrored = false;
     bool inverted = false; // light modules on a dark background
     int eci = -1;        // last ECI assignment seen, -1 if none
+    int fnc1 = 0;        // 1: FNC1 in first position (GS1), 2: second position (AIM); '%' in
+                         // alphanumeric data is then already translated to GS (0x1D)
+    std::vector<Segment> segments; // how the payload was encoded (needed to turn bytes into text)
     float corners[8] = {0}; // TL, TR, BR, BL (x,y) in image pixels
     int framesUsed = 1;  // >1 when decoded from fused frames
 };
@@ -99,6 +113,11 @@ FQR_API int fqr_count(const fqr_results* r);
 FQR_API const uint8_t* fqr_data(const fqr_results* r, int index, int* length);
 // info: version, ecLevel (ASCII), mask, mirrored, eci, framesUsed, inverted, micro
 FQR_API void fqr_info(const fqr_results* r, int index, int info[8], float corners[8]);
+// Segments of result `index`: writes up to max_segments quadruples
+// (mode, eci, offset, length) to out and returns the number of segments.
+FQR_API int fqr_segments(const fqr_results* r, int index, int* out, int max_segments);
+// 0: none, 1: FNC1 in first position (GS1), 2: FNC1 in second position (AIM)
+FQR_API int fqr_fnc1(const fqr_results* r, int index);
 FQR_API void fqr_free(fqr_results* r);
 
 FQR_API fqr_multiframe* fqr_mf_new(int effort, int flags);

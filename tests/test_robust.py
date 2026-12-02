@@ -26,6 +26,9 @@ def main():
         ("noise sigma 70", dict(module_px=3, noise=70), 0.9),
         ("perspective", dict(module_px=6, tilt=0.4, noise=5), 0.9),
         ("version 10", dict(module_px=2, blur=0.6, noise=8, version=10), 0.8),
+        ("hard shadow edge across the symbol", dict(module_px=4, shadow=0.75, noise=5), 0.9),
+        ("40 grey levels under a hard shadow", dict(module_px=4.5, contrast=0.16, shadow=0.5, gradient=0.5, noise=3), 0.85),
+        ("the same, light on dark", dict(module_px=4.5, contrast=0.16, shadow=0.4, invert=True, noise=3), 0.85),
     ):
         r, bad = rate(cfg)
         check(name, r >= minimum and bad == 0, f"rate {r:.2f} misreads {bad}")

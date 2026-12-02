@@ -106,6 +106,179 @@ void binarize(const Img& im, std::vector<uint8_t>& bin, float noise) {
     }
 }
 
+// Local contrast normalisation: out = 128 + 50 (p - mean) / max(sd, smin) with
+// mean and standard deviation over a window of about (2r+1)^2 pixels. Brings
+// symbols of low contrast to one common contrast so that the block binarizer
+// can find their finder patterns. smin keeps flat, noisy areas from being
+// amplified. The statistics are taken per 4x4 block and interpolated.
+void normalizeContrast(const Img& im, int r, float smin, std::vector<uint8_t>& out) {
+    const int w = im.w, h = im.h, B = 4;
+    const int bw = (w + B - 1) / B, bh = (h + B - 1) / B, R = std::max(1, r / B), iw = bw + 1;
+    out.resize((size_t)w * h);
+    // integrals of the block sums of p and p^2
+    std::vector<uint64_t> i1((size_t)iw * (bh + 1), 0), i2((size_t)iw * (bh + 1), 0);
+    std::vector<uint32_t> r1(bw), r2(bw);
+    for (int by = 0; by < bh; by++) {
+        std::fill(r1.begin(), r1.end(), 0u);
+        std::fill(r2.begin(), r2.end(), 0u);
+        for (int y = by * B; y < std::min(h, by * B + B); y++) {
+            const uint8_t* p = im.d + (size_t)y * im.stride;
+            for (int x = 0; x < w; x++) {
+                r1[x >> 2] += p[x];
+                r2[x >> 2] += (uint32_t)p[x] * p[x];
+            }
+        }
+        uint64_t* c1 = i1.data() + (size_t)(by + 1) * iw;
+        uint64_t* c2 = i2.data() + (size_t)(by + 1) * iw;
+        uint64_t a1 = 0, a2 = 0;
+        for (int bx = 0; bx < bw; bx++) {
+            a1 += r1[bx];
+            a2 += r2[bx];
+            c1[bx + 1] = c1[bx + 1 - iw] + a1;
+            c2[bx + 1] = c2[bx + 1 - iw] + a2;
+        }
+    }
+    // mean and gain per block
+    std::vector<float> M((size_t)bw * bh), G((size_t)bw * bh);
+    const float smin2 = smin * smin;
+    for (int by = 0; by < bh; by++) {
+        const int y0 = std::max(0, by - R), y1 = std::min(bh, by + R + 1);
+        const int py = std::min(h, y1 * B) - y0 * B;
+        for (int bx = 0; bx < bw; bx++) {
+            const int x0 = std::max(0, bx - R), x1 = std::min(bw, bx + R + 1);
+            const float inv = 1.0f / (float)(py * (std::min(w, x1 * B) - x0 * B));
+            const size_t a = (size_t)y0 * iw, b = (size_t)y1 * iw;
+            const float mean = (float)(i1[b + x1] - i1[b + x0] - i1[a + x1] + i1[a + x0]) * inv;
+            const float var = (float)(i2[b + x1] - i2[b + x0] - i2[a + x1] + i2[a + x0]) * inv - mean * mean;
+            M[(size_t)by * bw + bx] = mean;
+            G[(size_t)by * bw + bx] = 50.0f / std::sqrt(var > smin2 ? var : smin2);
+        }
+    }
+    // per pixel, with the block values interpolated between the block centres
+    std::vector<float> mb(bw), gb(bw), mx(w), gx(w);
+    for (int y = 0; y < h; y++) {
+        const float fy = ((float)y - 1.5f) / B;
+        int b0 = (int)std::floor(fy);
+        float ty = fy - (float)b0;
+        if (b0 < 0) { b0 = 0; ty = 0; }
+        if (b0 >= bh - 1) { b0 = bh - 1; ty = 0; }
+        const float* m0 = &M[(size_t)b0 * bw];
+        const float* g0 = &G[(size_t)b0 * bw];
+        const float* m1 = ty > 0 ? m0 + bw : m0;
+        const float* g1 = ty > 0 ? g0 + bw : g0;
+        for (int bx = 0; bx < bw; bx++) {
+            mb[bx] = m0[bx] + ty * (m1[bx] - m0[bx]);
+            gb[bx] = g0[bx] + ty * (g1[bx] - g0[bx]);
+        }
+        for (int x = 0; x < std::min(w, 2); x++) { mx[x] = mb[0]; gx[x] = gb[0]; }
+        for (int bx = 0; bx < bw; bx++) {
+            const int nx = std::min(bx + 1, bw - 1);
+            const float dm = mb[nx] - mb[bx], dg = gb[nx] - gb[bx];
+            const int xe = std::min(w, bx * B + 2 + B);
+            for (int x = bx * B + 2, j = 0; x < xe; x++, j++) {
+                const float t = ((float)j + 0.5f) / B;
+                mx[x] = mb[bx] + t * dm;
+                gx[x] = gb[bx] + t * dg;
+            }
+        }
+        const uint8_t* p = im.d + (size_t)y * im.stride;
+        uint8_t* o = out.data() + (size_t)y * w;
+        for (int x = 0; x < w; x++) {
+            const float v = 128.0f + gx[x] * ((float)p[x] - mx[x]);
+            o[x] = (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : v));
+        }
+    }
+}
+
+namespace {
+// Running maximum (or minimum) over a (2r+1)^2 square, van Herk / Gil-Werman:
+// three comparisons per pixel and direction whatever the radius.
+void morph(const uint8_t* in, int w, int h, int stride, int r, bool isMax, std::vector<uint8_t>& out) {
+    const int k = 2 * r + 1;
+    const uint8_t pad = isMax ? 0 : 255;
+    auto join = [isMax](const uint8_t* a, const uint8_t* b, uint8_t* o, int n) {
+        if (isMax)
+            for (int i = 0; i < n; i++) o[i] = a[i] > b[i] ? a[i] : b[i];
+        else
+            for (int i = 0; i < n; i++) o[i] = a[i] < b[i] ? a[i] : b[i];
+    };
+    std::vector<uint8_t> tmp((size_t)w * h);
+    {
+        const int n = w + 2 * r;
+        std::vector<uint8_t> p(n), g(n), q(n);
+        for (int y = 0; y < h; y++) {
+            memset(p.data(), pad, r);
+            memcpy(p.data() + r, in + (size_t)y * stride, w);
+            memset(p.data() + r + w, pad, r);
+            for (int b = 0; b < n; b += k) {
+                const int e = std::min(n, b + k);
+                g[b] = p[b];
+                q[e - 1] = p[e - 1];
+                if (isMax) {
+                    for (int i = b + 1; i < e; i++) g[i] = std::max(g[i - 1], p[i]);
+                    for (int i = e - 2; i >= b; i--) q[i] = std::max(q[i + 1], p[i]);
+                } else {
+                    for (int i = b + 1; i < e; i++) g[i] = std::min(g[i - 1], p[i]);
+                    for (int i = e - 2; i >= b; i--) q[i] = std::min(q[i + 1], p[i]);
+                }
+            }
+            join(q.data(), g.data() + 2 * r, tmp.data() + (size_t)y * w, w);
+        }
+    }
+    const int n = h + 2 * r;
+    std::vector<uint8_t> G((size_t)n * w), Q((size_t)n * w), padRow(w, pad);
+    auto row = [&](int i) { return (i < r || i >= r + h) ? padRow.data() : tmp.data() + (size_t)(i - r) * w; };
+    for (int b = 0; b < n; b += k) {
+        const int e = std::min(n, b + k);
+        memcpy(&G[(size_t)b * w], row(b), w);
+        for (int i = b + 1; i < e; i++) join(&G[(size_t)(i - 1) * w], row(i), &G[(size_t)i * w], w);
+        memcpy(&Q[(size_t)(e - 1) * w], row(e - 1), w);
+        for (int i = e - 2; i >= b; i--) join(&Q[(size_t)(i + 1) * w], row(i), &Q[(size_t)i * w], w);
+    }
+    out.resize((size_t)w * h);
+    for (int y = 0; y < h; y++) join(&Q[(size_t)y * w], &G[(size_t)(y + 2 * r) * w], out.data() + (size_t)y * w, w);
+}
+} // namespace
+
+// Grey-level closing with a (2r+1)^2 square: the white level of the image
+// wherever dark structures are narrower than the square. Unlike a local
+// maximum or mean it keeps the step of a hard shadow edge in place.
+void closeGray(const Img& im, int r, std::vector<uint8_t>& out) {
+    std::vector<uint8_t> d;
+    morph(im.d, im.w, im.h, im.stride, r, true, d);
+    morph(d.data(), im.w, im.h, im.w, r, false, out);
+}
+
+// Flat-field correction: im divided by its white level `white`, which is given
+// at 1 / (1 << sh) of the size. Takes out shadows and uneven lighting, which
+// are multiplicative. negative: im is the negative of the camera image; there
+// the lighting scales 255 - im, and `white` is the closing of the negative.
+void flatField(const Img& im, const Img& white, int sh, bool negative, std::vector<uint8_t>& out) {
+    out.resize((size_t)im.w * im.h);
+    float lut[256];
+    for (int i = 0; i < 256; i++) {
+        const int ref = negative ? 255 - i : i;  // light level in camera terms
+        lut[i] = (negative ? 300.0f : 220.0f) / (float)std::max(ref, 40);  // no gain beyond 5.5
+    }
+    for (int y = 0; y < im.h; y++) {
+        const uint8_t* p = im.d + (size_t)y * im.stride;
+        const uint8_t* wl = white.d + (size_t)std::min(y >> sh, white.h - 1) * white.stride;
+        uint8_t* o = out.data() + (size_t)y * im.w;
+        const int wmax = white.w - 1;
+        if (negative) {
+            for (int x = 0; x < im.w; x++) {
+                const float v = 530.0f - (float)(255 - p[x]) * lut[wl[std::min(x >> sh, wmax)]];
+                o[x] = (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : v));
+            }
+        } else {
+            for (int x = 0; x < im.w; x++) {
+                const float v = (float)p[x] * lut[wl[std::min(x >> sh, wmax)]];
+                o[x] = (uint8_t)(v > 255 ? 255 : v);
+            }
+        }
+    }
+}
+
 // Local-mean threshold over a (2r+1)^2 window (integral image). Slower but
 // follows illumination gradients more closely; used as a fallback.
 void binarizeMean(const Img& im, std::vector<uint8_t>& bin, int r) {

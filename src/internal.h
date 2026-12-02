@@ -46,7 +46,9 @@ int decodeVersionBits(const float* soft, int size);
 struct Decoded {
     std::string bytes;
     int eci = -1;
+    int fnc1 = 0;
     int corrected = 0;  // total corrected codewords
+    std::vector<Segment> segs;
 };
 // Full decode from a soft module matrix (soft > 0 means dark, |soft| is the
 // confidence). Tries the given format. Returns true on success.
@@ -68,6 +70,9 @@ struct Finder {
 };
 void binarize(const Img& im, std::vector<uint8_t>& bin, float noise);  // block-adaptive
 void binarizeMean(const Img& im, std::vector<uint8_t>& bin, int radius); // local mean
+void normalizeContrast(const Img& im, int r, float smin, std::vector<uint8_t>& out);  // local contrast
+void closeGray(const Img& im, int r, std::vector<uint8_t>& out);                     // white level
+void flatField(const Img& im, const Img& white, int sh, bool negative, std::vector<uint8_t>& out);
 void findFinders(const uint8_t* bin, int w, int h, std::vector<Finder>& out);
 void findFindersBlob(const Img& im, std::vector<Finder>& out);  // blur-tolerant
 
