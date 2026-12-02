@@ -171,7 +171,11 @@ def make_decoders(names=None, multi=False):
 
         def zx(im, **kw):
             out = []
-            for r in zxingcpp.read_barcodes(im, formats=fmt, **kw):
+            # single-symbol mode uses the single-symbol call of the library
+            found = zxingcpp.read_barcodes(im, formats=fmt, **kw) if multi else [zxingcpp.read_barcode(im, formats=fmt, **kw)]
+            for r in found:
+                if r is None or not r.valid:
+                    continue
                 p = r.position
                 out.append((_text(r.bytes), *_c([(q.x, q.y) for q in (p.top_left, p.top_right, p.bottom_right, p.bottom_left)])))
             return out
@@ -190,6 +194,9 @@ def make_decoders(names=None, multi=False):
     def _cv(det):
         def f(im):
             try:
+                if not multi:   # the single-symbol call reads a little more than the multi one
+                    t, p, _ = det.detectAndDecode(im)
+                    return [(t, *_c(p.reshape(-1, 2)))] if t else []
                 ok, texts, pts, _ = det.detectAndDecodeMulti(im)
             except cv2.error:
                 return []

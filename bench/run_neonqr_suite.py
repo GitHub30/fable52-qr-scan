@@ -3,10 +3,15 @@
 usage: run_neonqr_suite.py DATA_DIR OUT.json
 
 DATA_DIR holds the images written by that repository's own generator
-(benchmarks/bench_suite.cpp, exported to PGM) plus manifest.json. Scoring as in
-the original: a case is read when the payload is returned; a different text is
-a misread. Multi-frame cases (10 frames): fusion scanners get the frames in
-order, single-frame decoders succeed if any frame decodes.
+(benchmarks/bench_suite.cpp, exported to PGM) plus manifest.json. A case is
+read when the payload is among the returned texts; any other text is counted
+as a misread. (The original takes the first result only and stops at the first
+non-empty one; the two rules give the same numbers when there are no misreads.)
+Multi-frame cases (10 frames): fusion scanners get the frames in order,
+single-frame decoders succeed if any frame decodes.
+
+fqr was developed with these 20 images per category in view (they were not
+held out), so its numbers here are optimistic compared with fresh images.
 """
 import json, os, sys, time
 

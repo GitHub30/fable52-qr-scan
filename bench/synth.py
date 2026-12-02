@@ -24,7 +24,7 @@ def qr_matrix(text, error="M", version=None):
 def render(matrix, module_px, canvas=(240, 240), blur=0.0, noise=0.0, rotation=0.0,
            tilt=0.0, contrast=1.0, gradient=0.0, offset=(0.0, 0.0), jpeg=0, seed=0,
            bg=None, ss=4, motion=0.0, motion_angle=None, shadow=0.0, glare=0.0, invert=False,
-           saltpepper=0.0):
+           saltpepper=0.0, defocus=0.0):
     """Render a degraded view.
 
     module_px : module size in output pixels
@@ -36,6 +36,7 @@ def render(matrix, module_px, canvas=(240, 240), blur=0.0, noise=0.0, rotation=0
     glare     : strength (0..1) of a bright spot on the symbol
     invert    : light-on-dark symbol
     saltpepper: fraction of pixels replaced by black or white
+    defocus   : radius in output pixels of a disk-shaped point spread function (out-of-focus lens)
     """
     rs = np.random.RandomState(seed)
     n = matrix.shape[0]
@@ -66,6 +67,12 @@ def render(matrix, module_px, canvas=(240, 240), blur=0.0, noise=0.0, rotation=0
                               borderMode=cv2.BORDER_CONSTANT, borderValue=float(bgv)).astype(np.float32)
     if blur > 0:
         big = cv2.GaussianBlur(big, (0, 0), blur * ss)
+    if defocus > 0:
+        R = defocus * ss
+        n2 = int(np.ceil(R))
+        yy, xx = np.mgrid[-n2:n2 + 1, -n2:n2 + 1]
+        k = np.clip(R + 0.5 - np.hypot(xx, yy), 0, 1).astype(np.float32)   # anti-aliased disk
+        big = cv2.filter2D(big, -1, k / k.sum(), borderType=cv2.BORDER_REPLICATE)
     if motion > 0:
         ang = rs.uniform(0, 180) if motion_angle is None else motion_angle
         L = max(1, int(round(motion * ss)))

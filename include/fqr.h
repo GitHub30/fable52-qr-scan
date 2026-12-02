@@ -22,11 +22,15 @@ namespace fqr {
 
 struct Options {
     // 0: fast path only (clean images), 1: + grid refinement / deblurring,
-    // 2: + extra image scales and binarizations (default, most robust)
+    // 2: + extra image scales and binarizations (default, most robust).
+    // Other values are clamped to 0..2.
     int effort = 2;
-    // false: stop after the first decoded symbol; true: find all symbols
+    // false: stop after the first decoded symbol. true: find all symbols; the
+    // search then goes on through the later passes while a finder pattern is
+    // left that no symbol read so far accounts for.
     bool multi = false;
-    // also look for light-on-dark (inverted) symbols when nothing else is found
+    // also look for light-on-dark (inverted) symbols when no dark-on-light
+    // symbol was found (a frame with both kinds yields the dark-on-light ones)
     bool tryInvert = true;
     // also read Micro QR symbols (M1..M4)
     bool micro = true;
@@ -47,7 +51,9 @@ struct Result {
                          // with an empty payload are not reported.
     int version = 0;     // 1..40, or 1..4 (M1..M4) for Micro QR
     bool micro = false;  // Micro QR symbol
-    char ecLevel = 'L';  // 'L','M','Q','H' ('-' for Micro QR M1: error detection only)
+    char ecLevel = 'L';  // 'L','M','Q','H' ('-' for Micro QR M1, which has error detection only:
+                         // two check codewords. M1 is therefore read from clean samples only,
+                         // and a damaged M1 symbol can still be returned with a wrong payload.)
     int mask = 0;        // 0..7
     bool mirrored = false;
     bool inverted = false; // light modules on a dark background
@@ -55,7 +61,8 @@ struct Result {
     int fnc1 = 0;        // 1: FNC1 in first position (GS1), 2: second position (AIM); '%' in
                          // alphanumeric data is then already translated to GS (0x1D)
     std::vector<Segment> segments; // how the payload was encoded (needed to turn bytes into text)
-    float corners[8] = {0}; // TL, TR, BR, BL (x,y) in image pixels
+    float corners[8] = {0}; // TL, TR, BR, BL of the symbol as printed (x,y) in image pixels;
+                            // a mirrored symbol therefore runs the other way round in the image
     int framesUsed = 1;  // >1 when decoded from fused frames
 };
 
