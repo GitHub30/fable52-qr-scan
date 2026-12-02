@@ -20,7 +20,7 @@ const el = {
   body: document.body, stage: $("stage"), video: $("video"), overlay: $("overlay"), reticle: $("reticle"),
   placeholder: $("placeholder"), hint: $("hint"), hud: $("hud"), status: $("status"), file: $("file"),
   start: $("btn-start"), stop: $("btn-stop"), image: $("btn-image"), image2: $("btn-image2"),
-  torch: $("btn-torch"), flip: $("btn-flip"), zoomWrap: $("zoom-wrap"), zoom: $("zoom"), zoomOut: $("zoom-out"),
+  torch: $("btn-torch"), flip: $("btn-flip"), shot: $("btn-shot"), setHires: $("set-hires"), zoomWrap: $("zoom-wrap"), zoom: $("zoom"), zoomOut: $("zoom-out"),
   history: $("btn-history"), settings: $("btn-settings"), install: $("btn-install"),
   langMenu: $("lang-menu"), theme: $("theme"), toast: $("toast"), toastText: $("toast-text"), toastAction: $("toast-action"),
   dlgResult: $("dlg-result"), dlgHistory: $("dlg-history"), dlgSettings: $("dlg-settings"),
@@ -49,7 +49,7 @@ const store = {
 // Settings and history are shared by every tab and window of the app: they are read again
 // before each change and when another tab changes them, so that a deletion in one tab is
 // not undone by the next scan in another.
-const settings = { continuous: false, vibrate: true, history: true };
+const settings = { continuous: false, vibrate: true, history: true, hires: true };
 let history = [];
 function loadSettings() {
   const v = store.get("fqr.settings", {});
@@ -219,7 +219,10 @@ async function startCamera() {
   try {
     const stream = await navigator.mediaDevices.getUserMedia({
       audio: false,
-      video: { facingMode: { ideal: cam.facing }, width: { ideal: 1920 }, height: { ideal: 1080 } },
+      // 4K where the camera has it: small codes get more pixels (frames are still scanned reduced,
+      // with the middle of the picture at full resolution every other frame)
+      video: Object.assign(cam.deviceId ? { deviceId: { exact: cam.deviceId } } : { facingMode: { ideal: cam.facing } },
+        settings.hires ? { width: { ideal: 3840 }, height: { ideal: 2160 } } : { width: { ideal: 1920 }, height: { ideal: 1080 } }),
     });
     if (!cam.wanted || document.hidden) { stream.getTracks().forEach((t) => t.stop()); return; }
     // The page was hidden and shown again while the permission prompt was open: the camera is
@@ -253,6 +256,7 @@ async function startCamera() {
     if (session !== cam.session) return;      // stopped or hidden in the meantime: not an error of the camera
     releaseStream();
     cam.wanted = false;
+    cam.deviceId = "";                      // a camera that was picked by hand may be gone
     setStatus(err && err.message === "worker error" ? "err_engine" : (err && err.name ? cameraError(err) : "err_engine"), "error");
   } finally {
     done();
@@ -269,7 +273,7 @@ function releaseStream() {
   cam.scanning = false;
   el.body.classList.remove("scanning");
   el.placeholder.hidden = false; el.hud.hidden = true; el.reticle.hidden = true; el.hint.hidden = true;
-  el.torch.hidden = true; el.torch.setAttribute("aria-pressed", "false"); el.zoomWrap.hidden = true;
+  el.torch.hidden = true; el.torch.setAttribute("aria-pressed", "false"); el.zoomWrap.hidden = true; el.shot.hidden = true;
   clearOverlay();
   coverPage();
   if (cam.wake) { cam.wake.release().catch(() => {}); cam.wake = null; }
@@ -297,6 +301,12 @@ async function setupControls() {
   let caps = {};
   try { caps = typeof track.getCapabilities === "function" ? track.getCapabilities() : {}; } catch (e) { caps = {}; }
   el.torch.hidden = !caps.torch;
+  cam.caps = caps;
+  el.shot.hidden = typeof window.ImageCapture !== "function";
+  // keep refocusing (some cameras start with a fixed focus)
+  if (Array.isArray(caps.focusMode) && caps.focusMode.includes("continuous")) {
+    track.applyConstraints({ advanced: [{ focusMode: "continuous" }] }).catch(() => {});
+  }
   if (caps.zoom && caps.zoom.max > caps.zoom.min) {
     const cur = (track.getSettings && track.getSettings().zoom) || caps.zoom.min;
     el.zoom.min = String(caps.zoom.min);
@@ -346,8 +356,10 @@ async function tick() {
     // Usually the whole picture, reduced. Every eighth frame without a result gets the full search,
     // on the middle of the picture at the camera's own resolution (very small codes).
     let sx = 0, sy = 0, sw = vw, sh = vh;
-    if (deep && s < 1) { sw = Math.min(vw, side); sh = Math.min(vh, side); sx = (vw - sw) >> 1; sy = (vh - sh) >> 1; }
-    const k = deep ? 1 : s;
+    // Every other frame in between is that same middle part with the quick search.
+    const crop = !deep && s < 1 && cam.misses % 2 === 1;
+    if ((deep || crop) && s < 1) { sw = Math.min(vw, side); sh = Math.min(vh, side); sx = (vw - sw) >> 1; sy = (vh - sh) >> 1; }
+    const k = deep || crop ? 1 : s;
     const w = Math.max(21, Math.round(sw * k)), h = Math.max(21, Math.round(sh * k));
     let msg = null, transfer = null;
     if (workerCaps.offscreen && cam.bitmapOk && typeof createImageBitmap === "function") {
@@ -370,6 +382,7 @@ async function tick() {
     }
     msg.type = "frame";
     msg.deep = deep;
+    msg.crop = crop;
     const res = await scanJob(msg, transfer);
     cam.failures = 0;                    // only failures in a row count
     if (session !== cam.session || !cam.scanning) return;
@@ -385,7 +398,7 @@ async function tick() {
       cam.misses++;
       // Slow device: scan smaller frames, so that the picture is searched several times a second.
       // (Frames with the full search are left out of the average.)
-      if (!msg.deep && res.ms > 0) {
+      if (!msg.deep && !msg.crop && res.ms > 0) {
         cam.cost = cam.cost ? 0.8 * cam.cost + 0.2 * res.ms : res.ms;
         if (cam.cost > 140 && cam.side > 0) { cam.side--; cam.cost = 0; }
         else if (cam.cost < 35 && cam.side < SCAN_SIDES.length - 1) { cam.side++; cam.cost = 0; }
@@ -650,20 +663,21 @@ function renderHistory() {
 el.history.addEventListener("click", () => { loadHistory(); renderHistory(); openDialog(el.dlgHistory); });
 el.hisClear.addEventListener("click", () => { history = []; store.set("fqr.history", history); renderHistory(); });
 el.settings.addEventListener("click", () => openDialog(el.dlgSettings));
-for (const [box, key] of [[el.setContinuous, "continuous"], [el.setVibrate, "vibrate"], [el.setHistory, "history"]]) {
+for (const [box, key] of [[el.setContinuous, "continuous"], [el.setVibrate, "vibrate"], [el.setHistory, "history"], [el.setHires, "hires"]]) {
   box.checked = !!settings[key];
   box.addEventListener("change", () => {
     loadSettings();                               // keep what another tab changed
     settings[key] = box.checked;
     store.set("fqr.settings", settings);
     if (key === "history" && !box.checked) { history = []; store.set("fqr.history", history); }
+    if (key === "hires" && cam.scanning) { stopCamera(true); startCamera(); }
   });
 }
 window.addEventListener("storage", (e) => {
   if (e.key !== null && e.key !== "fqr.settings" && e.key !== "fqr.history") return;
   loadSettings();
   loadHistory();
-  el.setContinuous.checked = settings.continuous; el.setVibrate.checked = settings.vibrate; el.setHistory.checked = settings.history;
+  el.setContinuous.checked = settings.continuous; el.setVibrate.checked = settings.vibrate; el.setHistory.checked = settings.history; el.setHires.checked = settings.hires;
   if (el.dlgHistory.open) renderHistory();
 });
 
@@ -685,9 +699,52 @@ el.torch.addEventListener("click", async () => {
   } catch (e) { /* the device refused: leave the button as it is */ }
 });
 el.flip.addEventListener("click", async () => {
-  cam.facing = cam.facing === "environment" ? "user" : "environment";
+  // Go through all cameras of the device (phones list their wide, tele and macro lenses separately),
+  // not only front and back.
+  let list = [];
+  try { list = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === "videoinput" && d.deviceId); } catch (e) { /* below */ }
+  const cur = cam.track && cam.track.getSettings ? cam.track.getSettings().deviceId : "";
+  if (list.length > 1) {
+    const next = list[(list.findIndex((d) => d.deviceId === cur) + 1) % list.length];
+    cam.deviceId = next.deviceId;
+    if (next.label) toast(next.label);
+  } else {
+    cam.deviceId = "";
+    cam.facing = cam.facing === "environment" ? "user" : "environment";
+  }
   stopCamera(true);
   await startCamera();
+});
+// A photo at the full resolution of the sensor (far more pixels than the video), searched like an image file.
+el.shot.addEventListener("click", async () => {
+  if (!cam.track || cam.shooting) return;
+  cam.shooting = true;
+  try {
+    const blob = await new window.ImageCapture(cam.track).takePhoto();
+    await scanImage(blob);
+  } catch (e) {
+    setStatus("err_image", "error");
+  } finally {
+    cam.shooting = false;
+  }
+});
+// Tap on the picture: focus (and expose) there, then go back to continuous focus.
+let focusTimer = 0;
+el.stage.addEventListener("click", (e) => {
+  const caps = cam.caps || {}, track = cam.track;
+  if (!cam.scanning || !track || !Array.isArray(caps.focusMode) || e.target.closest("button, input, label, a")) return;
+  const r = el.video.getBoundingClientRect(), vw = el.video.videoWidth, vh = el.video.videoHeight;
+  if (!vw || !vh || !r.width) return;
+  const s = Math.max(r.width / vw, r.height / vh);            // object-fit: cover
+  const x = Math.min(1, Math.max(0, ((e.clientX - r.left) - (r.width - vw * s) / 2) / (vw * s)));
+  const y = Math.min(1, Math.max(0, ((e.clientY - r.top) - (r.height - vh * s) / 2) / (vh * s)));
+  const mode = caps.focusMode.includes("single-shot") ? "single-shot" : caps.focusMode.includes("continuous") ? "continuous" : "";
+  if (!mode) return;
+  track.applyConstraints({ advanced: [{ pointsOfInterest: [{ x, y }], focusMode: mode }] }).catch(() => {});
+  clearTimeout(focusTimer);
+  if (mode === "single-shot" && caps.focusMode.includes("continuous")) {
+    focusTimer = setTimeout(() => { if (cam.track === track) track.applyConstraints({ advanced: [{ focusMode: "continuous" }] }).catch(() => {}); }, 4000);
+  }
 });
 el.zoom.addEventListener("input", () => {
   const z = Number(el.zoom.value);

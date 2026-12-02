@@ -170,7 +170,9 @@ self.onmessage = async (ev) => {
       if (m.type === "frame") {
         // Camera: frames go through the multi-frame scanner. Every now and then the page sends a
         // "deep" frame instead (the middle of the picture at full resolution), which gets the full search.
-        results = m.deep ? collect(M._fqr_scan(gp, w, h, w, 2, 0)) : collect(M._fqr_mf_feed(mf, gp, w, h, w));
+        results = m.deep ? collect(M._fqr_scan(gp, w, h, w, 2, 0))
+          : m.crop ? collect(M._fqr_scan(gp, w, h, w, 1, 0))       // the middle at full resolution, quick search
+            : collect(M._fqr_mf_feed(mf, gp, w, h, w));
       } else if (m.quick) {
         results = collect(M._fqr_scan(gp, w, h, w, 2, 1));   // a tile of a large photo: everything, all symbols
       } else {
