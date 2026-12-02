@@ -254,6 +254,10 @@ const shot = (page, name) => (SHOTS ? page.screenshot({ path: SHOTS + "/" + name
     const page = await ctx.newPage();
     watch(page, "tiny");
     await page.goto(BASE + "en/");
+    await page.click("#btn-settings");
+    await open(page, "#dlg-settings");
+    await page.check("#set-hires");          // the camera's full resolution (off by default, see the README)
+    await page.click("#dlg-settings [data-close]");
     await page.click("#btn-start");
     await open(page, "#dlg-result", 60000);
     check("camera: very small code (1.2 px per module in a 1920x1080 frame)", (await text(page, "#res-text")) === "https://example.com/tiny-code",
@@ -279,7 +283,7 @@ const shot = (page, name) => (SHOTS ? page.screenshot({ path: SHOTS + "/" + name
     await page.click("#btn-shot");
     await page.waitForFunction(() => document.getElementById("status").dataset.tone === "error", null, { timeout: 30000 });
     check("camera: photo without a code is searched and reported", (await text(page, "#status")).startsWith("No QR code"), await text(page, "#status"));
-    check("settings: high-resolution video is on by default", await page.evaluate(() => document.getElementById("set-hires").checked));
+    check("settings: high-resolution video is off by default", await page.evaluate(() => !document.getElementById("set-hires").checked));
     await page.click("#btn-stop");
     await ctx.close();
   });

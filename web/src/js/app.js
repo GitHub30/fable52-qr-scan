@@ -49,7 +49,7 @@ const store = {
 // Settings and history are shared by every tab and window of the app: they are read again
 // before each change and when another tab changes them, so that a deletion in one tab is
 // not undone by the next scan in another.
-const settings = { continuous: false, vibrate: true, history: true, hires: true };
+const settings = { continuous: false, vibrate: true, history: true, hd: false };
 let history = [];
 function loadSettings() {
   const v = store.get("fqr.settings", {});
@@ -219,10 +219,11 @@ async function startCamera() {
   try {
     const stream = await navigator.mediaDevices.getUserMedia({
       audio: false,
-      // 4K where the camera has it: small codes get more pixels (frames are still scanned reduced,
-      // with the middle of the picture at full resolution every other frame)
+      // The camera is opened at a modest size, exactly as phones expect for their default
+      // (multi-lens) camera; the resolution is raised afterwards on the open track. Asking for 4K
+      // here can make a phone pick a camera mode without lens switching, that is without optical zoom.
       video: Object.assign(cam.deviceId ? { deviceId: { exact: cam.deviceId } } : { facingMode: { ideal: cam.facing } },
-        settings.hires ? { width: { ideal: 3840 }, height: { ideal: 2160 } } : { width: { ideal: 1920 }, height: { ideal: 1080 } }),
+        { width: { ideal: 1280 }, height: { ideal: 720 } }),
     });
     if (!cam.wanted || document.hidden) { stream.getTracks().forEach((t) => t.stop()); return; }
     // The page was hidden and shown again while the permission prompt was open: the camera is
@@ -231,6 +232,8 @@ async function startCamera() {
     cam.stream = stream;
     cam.track = stream.getVideoTracks()[0];
     cam.track.addEventListener("ended", () => { if (cam.stream === stream) stopCamera(); });
+    await raiseResolution(cam.track);
+    if (session !== cam.session) return;
     el.video.srcObject = stream;
     // a camera that never delivers a picture must not leave the app at "starting"
     let timer = 0;
@@ -264,6 +267,28 @@ async function startCamera() {
     // that start was dropped, the camera is still wanted.
     if (session !== cam.session && cam.wanted && !cam.scanning && !cam.starting && !document.hidden) startCamera();
   }
+}
+
+const zoomRange = (track) => {
+  try { const z = track.getCapabilities().zoom; return z && z.max > z.min ? z.max - z.min : 0; } catch (e) { return 0; }
+};
+// More pixels for small codes, but never at the price of the zoom: if the camera loses (part of)
+// its zoom range at the higher resolution, the size it was opened with is restored.
+async function raiseResolution(track) {
+  cam.upscaled = false;
+  if (!settings.hd || typeof track.applyConstraints !== "function") return;
+  const before = zoomRange(track);
+  for (const [w, h] of [[3840, 2160], [1920, 1080]]) {
+    try {
+      await track.applyConstraints({ width: { ideal: w }, height: { ideal: h } });
+      if (zoomRange(track) >= before) { cam.upscaled = true; return; }
+    } catch (e) { /* next size */ }
+  }
+  await lowerResolution(track);
+}
+async function lowerResolution(track) {
+  cam.upscaled = false;
+  try { await track.applyConstraints({ width: { ideal: 1280 }, height: { ideal: 720 } }); } catch (e) { /* stays */ }
 }
 
 function releaseStream() {
@@ -304,7 +329,8 @@ async function setupControls() {
   cam.caps = caps;
   el.shot.hidden = typeof window.ImageCapture !== "function";
   // keep refocusing (some cameras start with a fixed focus)
-  if (Array.isArray(caps.focusMode) && caps.focusMode.includes("continuous")) {
+  const now = track.getSettings ? track.getSettings() : {};
+  if (Array.isArray(caps.focusMode) && caps.focusMode.includes("continuous") && now.focusMode !== "continuous") {
     track.applyConstraints({ advanced: [{ focusMode: "continuous" }] }).catch(() => {});
   }
   if (caps.zoom && caps.zoom.max > caps.zoom.min) {
@@ -332,7 +358,14 @@ async function applyZoom() {
   while (cam.zoomNext !== null && cam.track) {
     const z = cam.zoomNext;
     cam.zoomNext = null;
-    try { await cam.track.applyConstraints({ advanced: [{ zoom: z }] }); } catch (e) { break; }
+    try {
+      await cam.track.applyConstraints({ advanced: [{ zoom: z }] });
+    } catch (e) {
+      // refused at the raised resolution: go back to the size the camera was opened with and try once more
+      if (!cam.upscaled) break;
+      await lowerResolution(cam.track);
+      try { await cam.track.applyConstraints({ advanced: [{ zoom: z }] }); } catch (e2) { break; }
+    }
   }
   cam.zoomBusy = false;
 }
@@ -663,21 +696,21 @@ function renderHistory() {
 el.history.addEventListener("click", () => { loadHistory(); renderHistory(); openDialog(el.dlgHistory); });
 el.hisClear.addEventListener("click", () => { history = []; store.set("fqr.history", history); renderHistory(); });
 el.settings.addEventListener("click", () => openDialog(el.dlgSettings));
-for (const [box, key] of [[el.setContinuous, "continuous"], [el.setVibrate, "vibrate"], [el.setHistory, "history"], [el.setHires, "hires"]]) {
+for (const [box, key] of [[el.setContinuous, "continuous"], [el.setVibrate, "vibrate"], [el.setHistory, "history"], [el.setHires, "hd"]]) {
   box.checked = !!settings[key];
   box.addEventListener("change", () => {
     loadSettings();                               // keep what another tab changed
     settings[key] = box.checked;
     store.set("fqr.settings", settings);
     if (key === "history" && !box.checked) { history = []; store.set("fqr.history", history); }
-    if (key === "hires" && cam.scanning) { stopCamera(true); startCamera(); }
+    if (key === "hd" && cam.scanning) { stopCamera(true); startCamera(); }
   });
 }
 window.addEventListener("storage", (e) => {
   if (e.key !== null && e.key !== "fqr.settings" && e.key !== "fqr.history") return;
   loadSettings();
   loadHistory();
-  el.setContinuous.checked = settings.continuous; el.setVibrate.checked = settings.vibrate; el.setHistory.checked = settings.history; el.setHires.checked = settings.hires;
+  el.setContinuous.checked = settings.continuous; el.setVibrate.checked = settings.vibrate; el.setHistory.checked = settings.history; el.setHires.checked = settings.hd;
   if (el.dlgHistory.open) renderHistory();
 });
 
@@ -713,6 +746,7 @@ el.flip.addEventListener("click", async () => {
     cam.facing = cam.facing === "environment" ? "user" : "environment";
   }
   stopCamera(true);
+  await new Promise((r) => setTimeout(r, 150));       // phones need a moment to release the sensor
   await startCamera();
 });
 // A photo at the full resolution of the sensor (far more pixels than the video), searched like an image file.
