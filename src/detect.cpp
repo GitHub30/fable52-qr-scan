@@ -375,6 +375,42 @@ struct Scan {
     }
 };
 
+// Second moments of the dark blob around (x0, y0): the core of a finder
+// pattern, which its light ring encloses. False if the blob leaves the search
+// box (then it is not an enclosed core, or the ring is broken).
+bool coreMoments(const uint8_t* bin, int w, int h, int x0, int y0, int rad, std::vector<uint8_t>& seen,
+                 std::vector<int>& stack, double& area, float& sxx, float& sxy, float& syy) {
+    const int bx0 = x0 - rad, by0 = y0 - rad, side = 2 * rad + 1;
+    if (bx0 < 0 || by0 < 0 || x0 + rad >= w || y0 + rad >= h || !bin[(size_t)y0 * w + x0]) return false;
+    seen.assign((size_t)side * side, 0);
+    stack.clear();
+    stack.push_back(rad * side + rad);
+    seen[(size_t)rad * side + rad] = 1;
+    double n = 0, mx = 0, my = 0, mxx = 0, mxy = 0, myy = 0;
+    while (!stack.empty()) {
+        const int id = stack.back();
+        stack.pop_back();
+        const int lx = id % side, ly = id / side;
+        if (lx == 0 || ly == 0 || lx == side - 1 || ly == side - 1) return false;
+        const double dx = lx - rad, dy = ly - rad;
+        n += 1; mx += dx; my += dy; mxx += dx * dx; mxy += dx * dy; myy += dy * dy;
+        static const int ox[4] = {1, -1, 0, 0}, oy[4] = {0, 0, 1, -1};
+        for (int k = 0; k < 4; k++) {
+            const int nx = lx + ox[k], ny = ly + oy[k];
+            const size_t ni = (size_t)ny * side + nx;
+            if (seen[ni] || !bin[(size_t)(by0 + ny) * w + bx0 + nx]) continue;
+            seen[ni] = 1;
+            stack.push_back((int)ni);
+        }
+    }
+    mx /= n; my /= n;
+    area = n;
+    sxx = (float)(mxx / n - mx * mx + 1.0 / 12);
+    sxy = (float)(mxy / n - mx * my);
+    syy = (float)(myy / n - my * my + 1.0 / 12);
+    return true;
+}
+
 } // namespace
 
 void findFinders(const uint8_t* bin, int w, int h, std::vector<Finder>& out) {
@@ -383,8 +419,10 @@ void findFinders(const uint8_t* bin, int w, int h, std::vector<Finder>& out) {
     Scan sc{bin, w, h};
     std::vector<int> edges;
     edges.reserve(w + 2);
-    struct Acc { double x, y, ms; int n; float rx, ry; int hits; };
+    struct Acc { double x, y, ms; int n; float rx, ry; int hits; float sxx, sxy, syy; };
     std::vector<Acc> acc;
+    std::vector<uint8_t> seen;
+    std::vector<int> stack;
     // coarse spatial index over the candidates (textured images can produce thousands)
     const int CS = 32, gw = w / CS + 1, gh = h / CS + 1;
     std::vector<std::vector<int>> grid((size_t)gw * gh);
@@ -442,10 +480,12 @@ void findFinders(const uint8_t* bin, int w, int h, std::vector<Finder>& out) {
                 }))
                 continue;
             int ix = std::min(w - 1, (int)cx);
-            int maxRun = (int)(ms * 2.5f) + 3;
+            // the pattern may be foreshortened up to about 1:3
+            const float AN = 3.3f;
+            int maxRun = (int)(ms * (AN + 0.3f)) + 3;
             float cv, mv;
             if (!sc.cross(ix, y, 0, 1, maxRun, cv, mv)) continue;
-            if (mv > ms * 2.2f || ms > mv * 2.2f) continue;
+            if (mv > ms * AN || ms > mv * AN) continue;
             float cy = y + 0.5f + cv;
             int iy = std::min(h - 1, std::max(0, (int)cy));
             float ch, mh;
@@ -462,14 +502,24 @@ void findFinders(const uint8_t* bin, int w, int h, std::vector<Finder>& out) {
                 }))
                 continue;
             if (acc.size() >= maxAcc) continue;
-            acc.push_back({cx, cy, m, 1, m * 1.2f, m * 1.2f, 1});
+            acc.push_back({cx, cy, m, 1, m * 1.2f, m * 1.2f, 1, 0, 0, 0});
+            if (mh > 1.4f * mv || mv > 1.4f * mh) {  // clearly not square: measure the shape of the core
+                double area;
+                float sxx, sxy, syy;
+                const int rad = (int)(3.5f * std::max(mh, mv)) + 2;
+                if (coreMoments(bin, w, h, std::min(w - 1, (int)cx), std::min(h - 1, std::max(0, (int)cy)), rad, seen,
+                                stack, area, sxx, sxy, syy) &&
+                    area > 3.0 * mh * mv && area < 20.0 * mh * mv) {
+                    acc.back().sxx = sxx; acc.back().sxy = sxy; acc.back().syy = syy;
+                }
+            }
             int gx = std::min(gw - 1, std::max(0, (int)(cx / CS))), gy = std::min(gh - 1, std::max(0, (int)(cy / CS)));
             grid[(size_t)gy * gw + gx].push_back((int)acc.size() - 1);
         }
     }
     out.reserve(acc.size());
     for (const Acc& a : acc)
-        out.push_back({(float)(a.x / a.n), (float)(a.y / a.n), (float)(a.ms / a.n), a.hits});
+        out.push_back({(float)(a.x / a.n), (float)(a.y / a.n), (float)(a.ms / a.n), a.hits, a.sxx, a.sxy, a.syy});
 }
 
 // Blob based finder detector for heavily blurred images, where the 1:1:3:1:1

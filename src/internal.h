@@ -67,6 +67,9 @@ struct Finder {
     float x, y;   // centre (pixel-edge coordinates: pixel i covers [i, i+1))
     float ms;     // estimated module size along the scan axes
     int count;    // number of confirming scan lines
+    // covariance of the dark 3x3-module core in pixels^2 (0: not measured);
+    // gives the local affine shape of a strongly foreshortened pattern
+    float sxx = 0, sxy = 0, syy = 0;
 };
 void binarize(const Img& im, std::vector<uint8_t>& bin, float noise);  // block-adaptive
 void binarizeMean(const Img& im, std::vector<uint8_t>& bin, int radius); // local mean

@@ -41,7 +41,7 @@ if __name__ == "__main__":
     text, img = scene(320, 240, 1.5, noise=5, blur=0.5)
     cases.append(("QVGA 320x240, 1.5 px/module (hard)", img, text))
     for p in sys.argv[2:]:
-        im = cv2.imread(p, 0)
+        im = cv2.imread(p, cv2.IMREAD_GRAYSCALE | cv2.IMREAD_IGNORE_ORIENTATION)
         cases.append((f"photo {im.shape[1]}x{im.shape[0]} ({os.path.basename(os.path.dirname(p))})", im, None))
     rows = []
     print(f"{'case':38s} " + " ".join(f"{k:>17s}" for k in D))

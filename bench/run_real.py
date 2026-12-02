@@ -38,12 +38,22 @@ def load_quads(txt):
     return quads
 
 
+def load_gray(path):
+    """Grey image as stored. OpenCV would otherwise turn the image by its EXIF
+    orientation, and the labels of the data set are in stored-pixel coordinates
+    (24 photographs with 437 of the 1232 labelled symbols are affected)."""
+    return cv2.imread(path, cv2.IMREAD_GRAYSCALE | cv2.IMREAD_IGNORE_ORIENTATION)
+
+
 def work(path):
     global _D
     if _D is None:
         _D = dec_mod.make_decoders(NAMES, multi=True)
-    im = cv2.imread(path, cv2.IMREAD_GRAYSCALE)
+    im = load_gray(path)
     quads = load_quads(os.path.splitext(path)[0] + ".txt")
+    for q in quads:  # a label outside the image means image and labels do not belong together
+        cx, cy = q.mean(axis=0)
+        assert 0 <= cx < im.shape[1] and 0 <= cy < im.shape[0], (path, im.shape, q.tolist())
     out = {"path": path, "shape": im.shape, "n": len(quads), "res": {}}
     for k, f in _D.items():
         t = time.perf_counter()
@@ -71,7 +81,7 @@ def work_decoding(path):
     global _D
     if _D is None:
         _D = dec_mod.make_decoders(NAMES, multi=True)
-    im = cv2.imread(path, cv2.IMREAD_GRAYSCALE)
+    im = load_gray(path)
     truth = open(os.path.splitext(path)[0] + ".txt", "rb").read().decode("utf-8", "replace")
     norm = lambda t: " ".join(t.replace("\r", "").split())
     return {k: any(norm(x[0]) == norm(truth) for x in f(im)) for k, f in _D.items()}

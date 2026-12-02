@@ -121,7 +121,8 @@ def _quads(txt):
 
 
 def _run_real(path):
-    img = cv2.imread(path, 0)
+    # as stored: the labels are in stored-pixel coordinates, not EXIF-rotated ones
+    img = cv2.imread(path, cv2.IMREAD_GRAYSCALE | cv2.IMREAD_IGNORE_ORIENTATION)
     quads = _quads(os.path.splitext(path)[0] + ".txt")
     t = time.perf_counter()
     res = fqr.scan(img, effort=EFFORT, multi=True)

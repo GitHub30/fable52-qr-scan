@@ -2501,8 +2501,9 @@ const FitEntry& finderFit(Ctx& c, const std::vector<Finder>& fs, std::vector<Fit
         if (best < 0 || fits[i].score > fits[best].score) best = (int)i;
         if (fits[i].bin == bin) hit = (int)i;
     }
-    if (best >= 0 && (fits[best].score >= 0.6f || n >= (blob ? 2 : 3))) return fits[best];
-    if (hit >= 0) return fits[hit];
+    // A mediocre fit may be a neighbouring optimum (frame turned or scaled):
+    // another start direction gets its chance before it is taken for good.
+    if (best >= 0 && (fits[best].score >= 0.8f || n >= (blob ? 2 : 3) || hit >= 0)) return fits[best];
     float len = std::hypot(dx, dy);
     dx /= len; dy /= len;
     auto start = [&](float scale) {
@@ -2520,6 +2521,30 @@ const FitEntry& finderFit(Ctx& c, const std::vector<Finder>& fs, std::vector<Fit
     if (!blob) {
         e = start(1.0f);
         e.score = fitFinder(c.im, e.c, e.au, e.av);
+        // Strongly foreshortened pattern: the square start frame is too far
+        // off. The covariance of the dark core gives A A^T of the true frame
+        // A (the core is the image of a 3x3 module square, covariance 0.75 I),
+        // so A = sqrt(cov / 0.75) R; the rotation R is found by trying.
+        const Finder& f = fs[idx];
+        const double a = f.sxx / 0.75, b = f.sxy / 0.75, d = f.syy / 0.75, det = a * d - b * b;
+        if (e.score < 0.75f && det > 1e-6 && a > 0 && d > 0) {
+            const double sq = std::sqrt(det), t = std::sqrt(a + d + 2 * sq);
+            const float s00 = (float)((a + sq) / t), s01 = (float)(b / t), s11 = (float)((d + sq) / t);
+            FitEntry best = e;
+            for (int k = 0; k < 6; k++) {
+                const float th = (float)k * (PI / 12), co = std::cos(th), si = std::sin(th);
+                FitEntry g = e;
+                g.c = P2{f.x, f.y};
+                g.au = P2{s00 * co + s01 * si, s01 * co + s11 * si};
+                g.av = P2{-s00 * si + s01 * co, -s01 * si + s11 * co};
+                g.score = fitFinder(c.im, g.c, g.au, g.av, true);
+                if (g.score > best.score) best = g;
+                if (best.score > 0.85f) break;
+            }
+            // only a clear success replaces the square fit: a mediocre frame
+            // would be taken for good and keep other start directions out
+            if (best.score >= 0.75f) e = best;
+        }
     } else {
         // blob detections carry only a coarse scale: fit from several
         static const float scales[4] = {1.0f, 1.5f, 2.2f, 0.7f};
@@ -2532,7 +2557,7 @@ const FitEntry& finderFit(Ctx& c, const std::vector<Finder>& fs, std::vector<Fit
         }
     }
     fits.push_back(e);
-    return fits.back();
+    return (best >= 0 && fits[best].score >= e.score) ? fits[best] : fits.back();
 }
 
 // pick the frame axis closest to direction (dx, dy), pointing the same way
@@ -2928,7 +2953,8 @@ void buildTriples(const std::vector<Finder>& f, const std::vector<float>& qual, 
                 float vx = f[c].x - f[a].x, vy = f[c].y - f[a].y;
                 float lu = std::hypot(ux, uy), lv = std::hypot(vx, vy);
                 float ratio = std::min(lu, lv) / std::max(lu, lv);
-                if (ratio < 0.4f) continue;
+                // arms as unequal as 1:3 only for patterns that are foreshortened themselves
+                if (ratio < 0.3f || (ratio < 0.4f && f[a].sxx <= 0 && f[b].sxx <= 0 && f[c].sxx <= 0)) continue;
                 float cosang = (ux * vx + uy * vy) / (lu * lv);
                 if (std::fabs(cosang) > 0.6f) continue;
                 float msMin = std::min(f[a].ms, std::min(f[b].ms, f[c].ms));
@@ -3006,6 +3032,7 @@ bool scanAt(Ctx& c, const Img& det, float scale, int binMode, std::vector<Result
     for (size_t i = 0; i < fs.size(); i++) {
         qual[i] = quality(fs[i]);
         fs[i].x *= inv; fs[i].y *= inv; fs[i].ms *= inv;
+        fs[i].sxx *= inv * inv; fs[i].sxy *= inv * inv; fs[i].syy *= inv * inv;
     }
     // Small candidates are remembered across passes: at about one pixel per
     // module every binarization shows a different subset of the finders.
