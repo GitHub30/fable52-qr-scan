@@ -123,6 +123,7 @@ p { margin: 0 0 12px; }
 .reticle i:nth-child(3) { right: 0; bottom: 0; border-left: 0; border-top: 0; border-radius: 0 0 12px 0; }
 .reticle i:nth-child(4) { left: 0; bottom: 0; border-right: 0; border-top: 0; border-radius: 0 0 0 12px; }
 .hint { position: absolute; left: 0; right: 0; bottom: calc(76px + var(--safe-b)); margin: 0 auto; width: fit-content; max-width: 90%; padding: 6px 14px; border-radius: 999px; background: rgba(5, 8, 12, .72); color: #fff; font-size: .92rem; text-align: center; }
+body.scanning .stage { touch-action: none; }
 .hud { position: absolute; inset: 0; display: flex; flex-direction: column; justify-content: space-between; padding: calc(10px + var(--safe-t)) calc(10px + var(--safe-r)) calc(12px + var(--safe-b)) calc(10px + var(--safe-l)); pointer-events: none; }
 .hud > * { pointer-events: auto; }
 .hud-top { display: flex; gap: 8px; align-items: center; }

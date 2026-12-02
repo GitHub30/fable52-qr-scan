@@ -310,7 +310,7 @@ async function setupControls() {
   if (caps.zoom && caps.zoom.max > caps.zoom.min) {
     const cur = (track.getSettings && track.getSettings().zoom) || caps.zoom.min;
     el.zoom.min = String(caps.zoom.min);
-    el.zoom.max = String(Math.min(caps.zoom.max, 10));
+    el.zoom.max = String(caps.zoom.max);      // the whole range: on phones the upper part is the tele lens
     el.zoom.step = String(caps.zoom.step || 0.1);
     el.zoom.value = String(cur);
     el.zoomOut.textContent = Number(cur).toFixed(1) + "×";
@@ -746,6 +746,24 @@ el.stage.addEventListener("click", (e) => {
     focusTimer = setTimeout(() => { if (cam.track === track) track.applyConstraints({ advanced: [{ focusMode: "continuous" }] }).catch(() => {}); }, 4000);
   }
 });
+// Pinch on the picture: zoom (the same camera zoom as the slider).
+const pinch = { pts: new Map(), dist: 0, zoom: 1 };
+const spread = () => { const [a, b] = [...pinch.pts.values()]; return Math.hypot(a.x - b.x, a.y - b.y); };
+el.stage.addEventListener("pointerdown", (e) => {
+  if (!cam.scanning || el.zoomWrap.hidden || e.pointerType !== "touch" || e.target.closest("button, input, label, a")) return;
+  pinch.pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  if (pinch.pts.size === 2) { pinch.dist = spread(); pinch.zoom = Number(el.zoom.value); }
+});
+el.stage.addEventListener("pointermove", (e) => {
+  if (!pinch.pts.has(e.pointerId)) return;
+  pinch.pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  if (pinch.pts.size !== 2 || !pinch.dist) return;
+  const z = Math.min(Number(el.zoom.max), Math.max(Number(el.zoom.min), pinch.zoom * spread() / pinch.dist));
+  el.zoom.value = String(z);
+  el.zoom.dispatchEvent(new Event("input"));
+});
+for (const type of ["pointerup", "pointercancel"]) el.stage.addEventListener(type, (e) => { pinch.pts.delete(e.pointerId); pinch.dist = 0; });
+
 el.zoom.addEventListener("input", () => {
   const z = Number(el.zoom.value);
   el.zoomOut.textContent = z.toFixed(1) + "×";
