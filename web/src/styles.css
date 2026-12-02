@@ -114,6 +114,7 @@ p { margin: 0 0 12px; }
 .stage.drag { outline: 3px dashed var(--accent); outline-offset: -8px; }
 .placeholder { position: relative; z-index: 2; display: grid; justify-items: center; gap: 14px; padding: 20px; text-align: center; color: #c9d3df; }
 .placeholder svg { color: #7db8ff; }
+.placeholder .btn.primary svg { color: inherit; }
 .cta { display: flex; flex-wrap: wrap; gap: 10px; justify-content: center; }
 .drop { margin: 0; font-size: .9rem; color: #c9d3df; }
 .reticle { position: absolute; inset: 0; margin: auto; width: min(64%, 64vh, 420px); aspect-ratio: 1; pointer-events: none; }

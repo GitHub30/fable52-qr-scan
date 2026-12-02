@@ -146,8 +146,9 @@ def main():
     if os.path.isdir(OUT):
         shutil.rmtree(OUT)
     os.makedirs(OUT)
-    for d in ("assets", "js", "wasm"):
-        shutil.copytree(os.path.join(SRC, d), os.path.join(OUT, d))
+    for d in ("assets", "js", "wasm", "article"):     # article: images of the write-up about the project
+        if os.path.isdir(os.path.join(SRC, d)):
+            shutil.copytree(os.path.join(SRC, d), os.path.join(OUT, d))
     os.remove(os.path.join(OUT, "js", "theme.js"))                      # inlined
 
     template = read("template.html")
