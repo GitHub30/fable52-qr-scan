@@ -2116,6 +2116,9 @@ struct Ctx {
     std::vector<Tried> tried;   // hypotheses that already went through the full pipeline
     int heavyBudget = 0;        // remaining refine + deblur attempts
     int heavyBudgetInit = 0;
+    struct Place { P2 c; float size; int used; };
+    std::vector<Place> places;  // heavy attempts by place (centre of the hypothesis)
+    int extraLeft = 0;          // heavy attempts beyond the budget that places with a small share may still get
     std::vector<BlindCand> blindCands;  // blurred hypotheses for the blind stage (see runBlind)
     int blindProbes = 0;        // remaining probes for such hypotheses
     int blindSolves = 0;        // remaining runs of the expensive blind stage
@@ -2123,6 +2126,7 @@ struct Ctx {
     int blindSeen = 0;          // probes that looked like a blurred symbol
     float noise = 0;            // estimated sensor noise sigma of the input
     std::vector<FitEntry> microCand;  // finders to try as Micro QR symbols
+    std::vector<P2> loose;            // multi: well fitted finder patterns left over by the passes so far
     bool lastPlausible = true;  // did the last tryVersion pass the function pattern check?
     float detNoise = -1;        // noise of the current detection image if it is not derived from c.noise
     bool negative = false;      // im is the negative of the input image
@@ -2424,8 +2428,29 @@ bool tryVersion(Ctx& c, P2 tl, P2 tr, P2 bl, P2 br, int ver, bool directOnly, Re
             std::hypot(t.br.x - br.x, t.br.y - br.y) < 2 * tol)
             return false;
     }
-    if (c.heavyBudget <= 0) return false;
-    c.heavyBudget -= std::max(1, (N * N) / 4000);  // cost grows with the symbol area
+    {
+        // The heavy stages run on a budget per scan. When it is used up, a
+        // place that has had little of it still gets a share, so that what
+        // else is in the frame (other symbols that cannot be read, clutter)
+        // does not decide whether this symbol is read.
+        const int cost = std::max(1, (N * N) / 4000);  // grows with the symbol area
+        const P2 ctr{0.25f * (tl.x + tr.x + bl.x + br.x), 0.25f * (tl.y + tr.y + bl.y + br.y)};
+        const float size = 0.5f * (std::hypot(tr.x - tl.x, tr.y - tl.y) + std::hypot(bl.x - tl.x, bl.y - tl.y));
+        Ctx::Place* place = nullptr;
+        for (Ctx::Place& pl : c.places)
+            if (std::hypot(pl.c.x - ctr.x, pl.c.y - ctr.y) < 0.35f * std::max(size, pl.size)) { place = &pl; break; }
+        if (c.heavyBudget <= 0) {
+            const int share = c.heavyBudgetInit / 3;
+            if ((place ? place->used : 0) >= share || c.extraLeft < cost) return false;
+            c.extraLeft -= cost;
+        }
+        c.heavyBudget -= cost;
+        if (!place) {
+            c.places.push_back({ctr, size, 0});
+            place = &c.places.back();
+        }
+        place->used += cost;
+    }
     c.tried.push_back({tl, tr, bl, br, ver});
 
     float score = refineQuad(im, q, N, tp, msPx);
@@ -3001,6 +3026,18 @@ bool sameSymbol(const Result& a, const Result& b) {
     return std::hypot(ax - bx, ay - by) * 0.25f < 0.4f * std::min(sa, sb);
 }
 
+// Is (x, y) inside the outline of the symbol?
+bool insideQuad(const Result& r, float x, float y) {
+    bool pos = false, neg = false;
+    for (int i = 0; i < 4; i++) {
+        int j = (i + 1) & 3;
+        float cr = (r.corners[2 * j] - r.corners[2 * i]) * (y - r.corners[2 * i + 1]) -
+                   (r.corners[2 * j + 1] - r.corners[2 * i + 1]) * (x - r.corners[2 * i]);
+        if (cr > 0) pos = true; else neg = true;
+    }
+    return !(pos && neg);
+}
+
 // Detect at one scale / binarization and decode from the full-resolution image.
 // Returns true if scanning can stop.
 bool scanAt(Ctx& c, const Img& det, float scale, int binMode, std::vector<Result>& results) {
@@ -3103,16 +3140,7 @@ bool scanAt(Ctx& c, const Img& det, float scale, int binMode, std::vector<Result
     }
     std::vector<char> used(fs.size(), 0);
     // finders that belong to symbols decoded at another scale
-    auto inside = [](const Result& r, float x, float y) {
-        bool pos = false, neg = false;
-        for (int i = 0; i < 4; i++) {
-            int j = (i + 1) & 3;
-            float cr = (r.corners[2 * j] - r.corners[2 * i]) * (y - r.corners[2 * i + 1]) -
-                       (r.corners[2 * j + 1] - r.corners[2 * i + 1]) * (x - r.corners[2 * i]);
-            if (cr > 0) pos = true; else neg = true;
-        }
-        return !(pos && neg);
-    };
+    auto inside = [](const Result& r, float x, float y) { return insideQuad(r, x, y); };
     for (size_t i = 0; i < fs.size(); i++)
         for (const Result& r : results)
             if (inside(r, fs[i].x, fs[i].y)) used[i] = 1;
@@ -3170,9 +3198,11 @@ bool scanAt(Ctx& c, const Img& det, float scale, int binMode, std::vector<Result
                 }
             }
     }
-    // Micro QR: remember the remaining well supported finders; they are tried
-    // once the regular search of this pass has finished (see runMicro).
-    if (c.opt.micro && binMode >= 0) {
+    // Remember the remaining well supported finders. They are tried as Micro QR
+    // symbols once the regular search of this pass has finished (see runMicro),
+    // and when all symbols are wanted they keep the search going: a finder
+    // pattern that no symbol accounts for is a symbol still to be read.
+    if ((c.opt.micro || c.opt.multi) && binMode >= 0) {
         int added = 0;
         for (size_t i = 0; i < fs.size() && added < 8; i++) {
             if (used[i] || qual[i] < 0.5f) continue;
@@ -3186,6 +3216,7 @@ bool scanAt(Ctx& c, const Img& det, float scale, int binMode, std::vector<Result
                     if (f->score > m.score) m = *f;  // keep the better registration
                 }
             if (!known) { c.microCand.push_back(*f); added++; }
+            if (c.opt.multi && f->score >= 0.7f && c.loose.size() < 64) c.loose.push_back(f->c);
         }
     }
     return false;
@@ -3195,6 +3226,7 @@ bool scanAt(Ctx& c, const Img& det, float scale, int binMode, std::vector<Result
 void runMicro(Ctx& c, std::vector<Result>& results) {
     std::vector<FitEntry> cand;
     cand.swap(c.microCand);
+    if (!c.opt.micro) return;
     for (const FitEntry& f : cand) {
         if (!results.empty() && !c.opt.multi) return;
         bool covered = false;
@@ -3542,6 +3574,7 @@ void scanCore(const Img& im, const Options& opt, std::vector<Result>& results,
     c.opt = opt;
     c.collect = collect;
     c.heavyBudget = c.heavyBudgetInit = opt.effort >= 2 ? 14 : (opt.effort == 1 ? 6 : 2);
+    c.extraLeft = 3 * c.heavyBudgetInit;
     c.blindProbes = opt.effort >= 2 ? 14 : (opt.effort == 1 ? 5 : 0);
     c.blurOnlyLeft = 6;
     c.blindSolves = opt.effort >= 2 ? 3 : 1;
@@ -3595,6 +3628,19 @@ void scanCore(const Img& im, const Options& opt, std::vector<Result>& results,
     }
     auto pixels = [&](int k) { return (double)lv[k].w * lv[k].h; };
     auto done = [&]() { return !results.empty(); };
+    // Is the search over? With the first symbol, unless all symbols are wanted:
+    // then it goes on through the later passes while a well fitted finder
+    // pattern is left that no symbol read so far accounts for.
+    auto finished = [&]() {
+        if (results.empty()) return false;
+        if (!opt.multi) return true;
+        for (const P2& f : c.loose) {
+            bool in = false;
+            for (const Result& r : results) in |= insideQuad(r, f.x, f.y);
+            if (!in) return false;
+        }
+        return true;
+    };
 
     // Low contrast and hard shadows: detection on copies that are divided by
     // their white level (which takes out shadows and uneven lighting) and then
@@ -3604,7 +3650,7 @@ void scanCore(const Img& im, const Options& opt, std::vector<Result>& results,
         int kb = 0;
         while (kb + 1 < nl && pixels(kb) > 6e5) kb++;
         Buf nrm, flat, white;
-        for (int k = nl - 1; k >= kb && !done(); k--) {
+        for (int k = nl - 1; k >= kb && !finished(); k--) {
             if (std::min(lv[k].w, lv[k].h) < 100) continue;
             const float nk = noise / (float)(1 << k);  // noise left at this level
             const float smin = std::max(5.0f, 6.0f * nk);
@@ -3679,11 +3725,11 @@ void scanCore(const Img& im, const Options& opt, std::vector<Result>& results,
         }
     };
     if (opt.tryInvert && !done()) negativePass(1);
-    if (opt.effort >= 2 && !done()) {
+    if (opt.effort >= 2 && !finished()) {
         if (normalisedPass()) return;
         if (opt.tryInvert && !done()) negativePass(2);
     }
-    if (done() || opt.effort <= 0) return;
+    if (finished() || opt.effort <= 0) return;
 
     // Pass 2: robustness strategies on a working level of moderate size.
     int b = 0;
@@ -3691,24 +3737,24 @@ void scanCore(const Img& im, const Options& opt, std::vector<Result>& results,
     const float bs = 1.0f / (1 << b);
     Buf up, blur;
     if (noise >= 30.0f && scanAt(c, im, 1.0f, 0, results)) return;  // in case smoothing hurt
-    if (done()) return;
+    if (finished()) return;
     if (pixels(b) <= 1.2e6) {  // tiny modules: detect on an enlarged copy
         upscale(lv[b], 2, up);
-        if (scanAt(c, up.img(), 2.0f * bs, 0, results) || done()) return;
-        if (runTiny(c, results) || done()) return;
+        if (scanAt(c, up.img(), 2.0f * bs, 0, results) || finished()) return;
+        if (runTiny(c, results) || finished()) return;
         runMicro(c, results);
-        if (done()) return;
+        if (finished()) return;
     }
     if (opt.effort <= 1) return;
     // low contrast / strong illumination gradients: local-mean binarization
-    if (scanAt(c, lv[b], bs, 12, results) || done()) return;
+    if (scanAt(c, lv[b], bs, 12, results) || finished()) return;
     int bb = b;  // heavy blur: blob detector (on at most ~0.7 MP)
     while (bb + 1 < nl && pixels(bb) > 7e5) bb++;
     c.heavyBudget = c.heavyBudgetInit;  // the blob pass is the one that needs the heavy stages
-    if (scanAt(c, lv[bb], 1.0f / (1 << bb), -1, results) || done()) return;
+    if (scanAt(c, lv[bb], 1.0f / (1 << bb), -1, results) || finished()) return;
     if (!wantSmooth) {  // sensor noise below the estimate threshold
         boxBlur3(lv[b], blur);
-        if (scanAt(c, blur.img(), bs, 0, results) || done()) return;
+        if (scanAt(c, blur.img(), bs, 0, results) || finished()) return;
     }
     if (pixels(b) <= 4e5) {
         upscale(lv[b], 3, up);
