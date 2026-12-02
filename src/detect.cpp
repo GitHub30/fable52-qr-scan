@@ -605,6 +605,28 @@ void findFindersBlob(const Img& im, std::vector<Finder>& out) {
         if (!dup) kept.push_back(p);
         if (kept.size() >= 20) break;
     }
+    // The strongest blobs of a cluttered frame may all be clutter (solid dots
+    // respond more strongly than a blurred finder pattern). Every part of the
+    // image keeps its own best ones as well.
+    {
+        const int T = 4;
+        int perTile[T * T] = {0};
+        for (const Peak& k : kept) perTile[std::min(T - 1, (int)(k.y * T / h)) * T + std::min(T - 1, (int)(k.x * T / w))]++;
+        for (const Peak& p : peaks) {
+            if (kept.size() >= 32) break;
+            int& n = perTile[std::min(T - 1, (int)(p.y * T / h)) * T + std::min(T - 1, (int)(p.x * T / w))];
+            if (n >= 2) continue;
+            bool dup = false;
+            for (const Peak& k : kept)
+                if (std::fabs(p.x - k.x) < 3 * std::max(p.s, k.s) && std::fabs(p.y - k.y) < 3 * std::max(p.s, k.s)) {
+                    dup = true;
+                    break;
+                }
+            if (dup) continue;
+            kept.push_back(p);
+            n++;
+        }
+    }
     for (const Peak& p : kept) out.push_back({p.x, p.y, p.s, (int)std::ceil(3 * p.s)});
 }
 

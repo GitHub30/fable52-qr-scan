@@ -2129,6 +2129,7 @@ struct Ctx {
     std::vector<P2> loose;            // multi: well fitted finder patterns left over by the passes so far
     bool lastPlausible = true;  // did the last tryVersion pass the function pattern check?
     float detNoise = -1;        // noise of the current detection image if it is not derived from c.noise
+    int tryLimit = 0;           // > 0: at most this many triples per pass (cheap extra passes)
     bool negative = false;      // im is the negative of the input image
     bool allowPairs = false;    // also try symbols with a hidden finder (second pass)
     bool trace = false;
@@ -2556,20 +2557,26 @@ const FitEntry& finderFit(Ctx& c, const std::vector<Finder>& fs, std::vector<Fit
         if (e.score < 0.75f && det > 1e-6 && a > 0 && d > 0) {
             const double sq = std::sqrt(det), t = std::sqrt(a + d + 2 * sq);
             const float s00 = (float)((a + sq) / t), s01 = (float)(b / t), s11 = (float)((d + sq) / t);
-            FitEntry best = e;
+            // start frames by how well they correlate before any optimisation
+            FitEntry g[6];
             for (int k = 0; k < 6; k++) {
                 const float th = (float)k * (PI / 12), co = std::cos(th), si = std::sin(th);
-                FitEntry g = e;
-                g.c = P2{f.x, f.y};
-                g.au = P2{s00 * co + s01 * si, s01 * co + s11 * si};
-                g.av = P2{-s00 * si + s01 * co, -s01 * si + s11 * co};
-                g.score = fitFinder(c.im, g.c, g.au, g.av, true);
-                if (g.score > best.score) best = g;
-                if (best.score > 0.85f) break;
+                g[k] = e;
+                g[k].c = P2{f.x, f.y};
+                g[k].au = P2{s00 * co + s01 * si, s01 * co + s11 * si};
+                g[k].av = P2{-s00 * si + s01 * co, -s01 * si + s11 * co};
+                P2 tc = g[k].c, tu = g[k].au, tv = g[k].av;
+                g[k].score = fitFinder(c.im, tc, tu, tv, true, true, true);  // score only
             }
-            // only a clear success replaces the square fit: a mediocre frame
-            // would be taken for good and keep other start directions out
-            if (best.score >= 0.75f) e = best;
+            std::sort(g, g + 6, [](const FitEntry& x, const FitEntry& y) { return x.score > y.score; });
+            // The two best are fitted, unless they do not resemble a finder
+            // pattern at all (texture). Only a clear success replaces the
+            // square fit: a mediocre frame would be taken for good and keep
+            // other start directions out.
+            for (int k = 0; k < 2 && g[k].score >= 0.2f && e.score < 0.85f; k++) {
+                const float sc = fitFinder(c.im, g[k].c, g[k].au, g[k].av, true);
+                if (sc >= 0.75f && sc > e.score) { e = g[k]; e.score = sc; }
+            }
         }
     } else {
         // blob detections carry only a coarse scale: fit from several
@@ -3146,6 +3153,7 @@ bool scanAt(Ctx& c, const Img& det, float scale, int binMode, std::vector<Result
             if (inside(r, fs[i].x, fs[i].y)) used[i] = 1;
     int maxTry = c.opt.effort == 0 ? 6 : (c.opt.effort == 1 ? 30 : 80);
     if (binMode < 0) maxTry = 30;  // blob triples are expensive to verify
+    if (c.tryLimit > 0) maxTry = std::min(maxTry, c.tryLimit);
     if (c.opt.multi) maxTry += 2 * (int)fs.size();
     std::vector<Triple> tr;
     buildTriples(fs, qual, used, binMode < 0, (size_t)maxTry * 6 + 200, tr);
@@ -3663,8 +3671,10 @@ void scanCore(const Img& im, const Options& opt, std::vector<Result>& results,
             normalizeContrast(flat.img(), 14, smin, nrm.d);
             nrm.w = lv[k].w; nrm.h = lv[k].h;
             c.detNoise = 50.0f * nk / smin;
+            c.tryLimit = 24;  // the patterns of a symbol stand out here; texture is not searched at length
             const bool stop = scanAt(c, nrm.img(), 1.0f / (1 << k), 0, results);
             c.detNoise = -1;
+            c.tryLimit = 0;
             if (stop) return true;
         }
         runMicro(c, results);
