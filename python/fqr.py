@@ -90,8 +90,10 @@ class Result:
 
 
 def _gray(img):
-    """8-bit grey image for the scanner. Colour is averaged; bool, float and
-    wider integer types are scaled (not truncated) to 0..255."""
+    """8-bit grey image for the scanner. Colour is averaged. bool and float
+    images (0..1, or 0..255 if they go beyond 1) and uint16 images (by the
+    number of bits they use: 10, 12 or 16) are scaled to 0..255; other integer
+    types are taken as 0..255 and clipped."""
     a = np.asarray(img)
     if a.ndim == 3 and a.shape[2] in (1, 3, 4):
         a = a[..., 0] if a.shape[2] == 1 else a[..., :3].mean(axis=2)
@@ -100,11 +102,15 @@ def _gray(img):
     if a.dtype == np.bool_:
         a = a.astype(np.uint8) * 255
     elif a.dtype.kind == "f":
-        # floating point images are 0..1 by convention unless they clearly use 0..255
-        scale = 255.0 if a.size and float(np.nanmax(a)) <= 1.0 else 1.0
+        # floating point images are 0..1 by convention unless they clearly use
+        # 0..255 (a few overshooting pixels do not make a 0..1 image a 0..255 one)
+        scale = 255.0 if a.size and float(np.nanpercentile(a, 99)) <= 1.0 else 1.0
         a = np.clip(np.nan_to_num(a * scale) + 0.5, 0, 255).astype(np.uint8)
     elif a.dtype == np.uint16:
-        a = (a >> 8).astype(np.uint8)
+        # 10- and 12-bit sensor data is usually stored unscaled
+        top = int(a.max()) if a.size else 0
+        shift = 0 if top < 256 else (2 if top < 1024 else (4 if top < 4096 else 8))
+        a = (a >> shift).astype(np.uint8)
     elif a.dtype != np.uint8:
         if a.dtype.kind not in "iu":
             raise TypeError("unsupported image dtype %s" % a.dtype)

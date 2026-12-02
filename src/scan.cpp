@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <exception>
 #include <cstring>
 #include <memory>
 
@@ -1124,7 +1125,7 @@ bool addPixRows(const Img& im, const Homog& H, const PsfTaps& T, float u0, float
             const double x = px + 0.5, y = py + 0.5;
             const double wi = 1.0 / (i20 * x + i21 * y + i22);
             const float u = (float)((i00 * x + i01 * y + i02) * wi), v = (float)((i10 * x + i11 * y + i12) * wi);
-            if (u < u0 || u >= u1 || v < v0 || v >= v1) continue;
+            if (!(u >= u0 && u < u1 && v >= v0 && v < v1)) continue;  // also drops NaN
             // the mapping is affine to a good approximation over one footprint
             const float j00 = (float)((i00 - u * i20) * wi), j01 = (float)((i01 - u * i21) * wi);
             const float j10 = (float)((i10 - v * i20) * wi), j11 = (float)((i11 - v * i21) * wi);
@@ -2985,8 +2986,19 @@ bool sameSymbol(const Result& a, const Result& b) {
         ax += a.corners[2 * i]; ay += a.corners[2 * i + 1];
         bx += b.corners[2 * i]; by += b.corners[2 * i + 1];
     }
-    float size = std::hypot(a.corners[2] - a.corners[0], a.corners[3] - a.corners[1]);
-    return std::hypot(ax - bx, ay - by) * 0.25f < size;
+    // the same place and about the same size: a small copy next to (or
+    // inside) a large symbol with the same content is a symbol of its own
+    auto side = [](const Result& r) {
+        float s = 0;
+        for (int i = 0; i < 4; i++) {
+            const int j = (i + 1) & 3;
+            s += std::hypot(r.corners[2 * j] - r.corners[2 * i], r.corners[2 * j + 1] - r.corners[2 * i + 1]);
+        }
+        return 0.25f * s;
+    };
+    const float sa = side(a), sb = side(b);
+    if (sa > 1.6f * sb || sb > 1.6f * sa) return false;
+    return std::hypot(ax - bx, ay - by) * 0.25f < 0.4f * std::min(sa, sb);
 }
 
 // Detect at one scale / binarization and decode from the full-resolution image.
@@ -3544,7 +3556,11 @@ void scanCore(const Img& im, const Options& opt, std::vector<Result>& results,
     struct BlindAtExit {
         Ctx& c;
         std::vector<Result>& r;
-        ~BlindAtExit() { runBlind(c, r); }
+        ~BlindAtExit() {
+            // not while another exception unwinds, and nothing may leave a destructor
+            if (std::uncaught_exceptions() > 0) return;
+            try { runBlind(c, r); } catch (...) {}
+        }
     } blindAtExit{c, results};
 
     // Image pyramid. Detection runs on reduced copies (cheap, less noise,
@@ -3702,9 +3718,19 @@ void scanCore(const Img& im, const Options& opt, std::vector<Result>& results,
     runMicro(c, results);
 }
 
-void scanImpl(const Img& im, const Options& opt, std::vector<Result>& results,
+void scanImpl(const Img& im, const Options& opt0, std::vector<Result>& results,
               std::vector<Collected>* collect) {
+    Options opt = opt0;
+    opt.effort = std::min(2, std::max(0, opt.effort));
     scanCore(im, opt, results, collect, 0);
+}
+
+// Corners are reported in the order of the symbol (TL, TR, BR, BL as printed).
+// A mirrored QR symbol is decoded as its transpose, which exchanges TR and BL.
+void orderCorners(Result& r) {
+    if (!r.mirrored || r.micro) return;  // Micro QR builds its quad in symbol order already
+    std::swap(r.corners[2], r.corners[6]);
+    std::swap(r.corners[3], r.corners[7]);
 }
 
 } // namespace
@@ -3712,6 +3738,7 @@ void scanImpl(const Img& im, const Options& opt, std::vector<Result>& results,
 std::vector<Result> scan(const uint8_t* gray, int width, int height, int stride, const Options& opt) {
     std::vector<Result> out;
     scanImpl(Img{gray, width, height, stride}, opt, out, nullptr);
+    for (Result& r : out) orderCorners(r);
     return out;
 }
 
@@ -3736,6 +3763,16 @@ MultiFrameScanner::MultiFrameScanner(const Options& opt) : impl_(new Impl) { imp
 MultiFrameScanner::~MultiFrameScanner() = default;
 void MultiFrameScanner::reset() { impl_->tracks.clear(); }
 
+// centre and mean side of a quad
+static void quadPlace(const float* q, float& cx, float& cy, float& side) {
+    cx = cy = side = 0;
+    for (int i = 0; i < 4; i++) {
+        const int j = (i + 1) & 3;
+        cx += 0.25f * q[2 * i]; cy += 0.25f * q[2 * i + 1];
+        side += 0.25f * std::hypot(q[2 * j] - q[2 * i], q[2 * j + 1] - q[2 * i + 1]);
+    }
+}
+
 static float zCorrelation(const std::vector<float>& a, const std::vector<float>& sum, float w) {
     double sab = 0, saa = 0, sbb = 0;
     for (size_t i = 0; i < a.size(); i++) {
@@ -3757,8 +3794,16 @@ std::vector<Result> MultiFrameScanner::feed(const uint8_t* gray, int width, int 
     for (const Collected& cz : col) {
         int hit = -1;
         float bestCorr = 0.3f;
+        float cx, cy, cs;
+        quadPlace(cz.quad, cx, cy, cs);
         for (size_t i = 0; i < s.tracks.size(); i++) {
             if (s.tracks[i].version != cz.version) continue;
+            // the same symbol is about where it was in its last frame (two
+            // symbols of one version share their function patterns, so the
+            // correlation alone cannot keep neighbours apart)
+            float tx, ty, ts;
+            quadPlace(s.tracks[i].quad, tx, ty, ts);
+            if (std::hypot(cx - tx, cy - ty) > 0.6f * std::max(cs, ts) || cs > 1.5f * ts || ts > 1.5f * cs) continue;
             float corr = zCorrelation(cz.z, s.tracks[i].sum, s.tracks[i].weight);
             if (corr > bestCorr) { bestCorr = corr; hit = (int)i; }
         }
@@ -3791,7 +3836,8 @@ std::vector<Result> MultiFrameScanner::feed(const uint8_t* gray, int width, int 
     for (size_t i = 0; i < s.tracks.size();) {
         Impl::Track& t = s.tracks[i];
         bool done = false;
-        if (touched[i] && t.frames >= 2) {
+        // (a scanner for one symbol at a time is done when the frame itself gave a result)
+        if (touched[i] && t.frames >= 2 && (s.opt.multi || results.empty())) {
             std::vector<float> z(t.sum.size());
             for (size_t k = 0; k < z.size(); k++) z[k] = t.sum[k] / t.weight;
             Result r;
@@ -3813,6 +3859,7 @@ std::vector<Result> MultiFrameScanner::feed(const uint8_t* gray, int width, int 
         }
     }
     if (s.tracks.size() > 16) s.tracks.erase(s.tracks.begin(), s.tracks.begin() + (s.tracks.size() - 16));
+    for (Result& r : results) orderCorners(r);
     return results;
 }
 

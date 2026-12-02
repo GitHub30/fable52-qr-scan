@@ -174,6 +174,40 @@ def main():
     check("two errors, junk after the terminator: still read", bool(r) and r[0].bytes == b"padding", repr(r))
     r = fqr.scan(draw(hurt(raw_symbol(1, "L", payload, "junk"), 3)))
     check("three errors and junk padding: refused (cannot be told from a miscorrection)", r == [], repr(r))
+    # ISO 18004 keeps 3 of the 7 check codewords of version 1-L against misdecoding:
+    # without pad codewords to vouch for it, a third error is not corrected
+    full = Bits().byte(b"seventeen bytes!!")
+    r = fqr.scan(draw(hurt(raw_symbol(1, "L", full), 2)))
+    check("version 1-L without padding, two errors: read", bool(r) and r[0].bytes == b"seventeen bytes!!", repr(r))
+    r = fqr.scan(draw(hurt(raw_symbol(1, "L", full), 3)))
+    check("version 1-L without padding, three errors: refused", r == [], repr(r))
+
+    # 7b. corners come in the order of the symbol, also when it is mirrored
+    base = np.pad(qr("corner order", 5, border=4), 20, constant_values=255)
+    c0 = fqr.scan(base)[0].corners
+    r = fqr.scan(np.ascontiguousarray(base[:, ::-1]))
+    w = base.shape[1]
+    ok = bool(r) and r[0].mirrored and all(abs(w - x - c0[i][0]) < 2 and abs(y - c0[i][1]) < 2
+                                             for i, (x, y) in enumerate(r[0].corners))
+    check("mirrored symbol: corners in symbol order", ok, repr(r and r[0].corners))
+
+    # 7c. a small copy next to a large symbol with the same payload is a symbol of its own
+    big, small = qr("same payload", 10, border=4), qr("same payload", 3, border=4)
+    canvas = np.full((big.shape[0] + 40, big.shape[1] + small.shape[1] + 40), 255, np.uint8)
+    canvas[20:20 + big.shape[0], 20:20 + big.shape[1]] = big
+    canvas[60:60 + small.shape[0], 20 + big.shape[1]:20 + big.shape[1] + small.shape[1]] = small
+    r = fqr.scan(canvas, multi=True)
+    check("two symbols with the same payload are both reported", len(r) == 2, repr(r))
+
+    # 7d. Python input: 10-bit data in uint16, float 0..1 with a few overshooting pixels
+    b10 = base.astype(np.uint16) * 4
+    fl = base.astype(np.float32) / 255
+    fl[0, 0] = 1.5
+    for name, v in (("uint16 holding 10 bits", b10), ("float 0..1 with an overshooting pixel", fl)):
+        r = fqr.scan(v)
+        check(f"python input {name}", bool(r) and r[0].text == "corner order", repr(r))
+    r = fqr.scan(base, effort=-3) + fqr.scan(base, effort=9)
+    check("effort outside 0..2 is clamped", len(r) == 2 and all(x.text == "corner order" for x in r))
 
     # 8. Micro QR seen in a mirror and / or light on dark
     for ver, text in (("M1", "12345"), ("M2", "ABC12"), ("M3", "fqr 3"), ("M4", "micro qr m4")):

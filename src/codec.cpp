@@ -339,10 +339,11 @@ void appendAlnum(std::string& s, const std::string& t, bool fnc1) {
     }
 }
 
-// Parses the data bit stream. padOk reports whether everything after the
-// terminator is padding as encoders write it (see below).
-// A wrong codeword that slipped through error correction almost never has it.
-bool parseBitStream(const uint8_t* data, int len, int ver, Decoded& out, bool& padOk) {
+// Parses the data bit stream. padBytes receives the number of whole codewords
+// after the terminator if they are padding as encoders write it (see below),
+// and -1 if they are not. A wrong codeword that slipped through error
+// correction almost never has valid padding.
+bool parseBitStream(const uint8_t* data, int len, int ver, Decoded& out, int& padBytes) {
     static const char ALNUM[] = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:";
     BitReader br{data, len * 8};
     int vc = ver <= 9 ? 0 : (ver <= 26 ? 1 : 2);
@@ -350,7 +351,7 @@ bool parseBitStream(const uint8_t* data, int len, int ver, Decoded& out, bool& p
     s.clear();
     out.segs.clear();
     out.fnc1 = 0;
-    padOk = true;
+    padBytes = 0;
     bool sawSegment = false;
     auto seg = [&](int mode, size_t start) {
         out.segs.push_back(Segment{mode, out.eci, (int)start, (int)(s.size() - start)});
@@ -476,14 +477,15 @@ bool parseBitStream(const uint8_t* data, int len, int ver, Decoded& out, bool& p
     {
         bool ok = true;
         while (br.left() > 0 && (br.pos & 7)) ok &= br.get(1) == 0;
-        int k = -1;  // index of the pad codeword, -1 while still in the zero bytes
+        int k = -1, n = 0;  // k: index of the pad codeword, -1 while still in the zero bytes
         while (br.left() >= 8) {
             const int v = br.get(8);
+            n++;
             if (k < 0 && v == 0) continue;
             k++;
             ok &= v == ((k & 1) ? 0x11 : 0xEC);
         }
-        padOk = ok;
+        padBytes = ok ? n : -1;
     }
     return sawSegment && !s.empty();
 }
@@ -587,6 +589,10 @@ bool decodeMicroSoft(const float* soft, const VersionInfo& vi, Decoded& out, int
     if (bestF < 0 || bestMm > 2) return false;
     const int sym = bestF >> 2, mask = bestF & 3;
     if (SYM[sym].m != m) return false;
+    // M1 only detects errors, with two check codewords: one garbage word in
+    // 65536 passes. It is therefore read from clean samples only: an exact
+    // format word and no module near the black / white threshold.
+    if (sym == 0 && bestMm != 0) return false;
     static const int qrMask[4] = {1, 4, 6, 7};
     const int D = SYM[sym].data, E = SYM[sym].ecc;
     const bool shortLast = (m == 1 || m == 3);
@@ -594,16 +600,20 @@ bool decodeMicroSoft(const float* soft, const VersionInfo& vi, Decoded& out, int
     if ((int)vi.dataIdx.size() < dataBits + 8 * E) return false;
     uint8_t cw[32];
     int pos = 0;
+    float absSum = 0, absMin = 1e9f;
     for (int k = 0; k < D + E; k++) {
         int nb = (shortLast && k == D - 1) ? 4 : 8, byte = 0;
         for (int b = 0; b < nb; b++) {
             int idx = vi.dataIdx[pos++];
             float sv = soft[idx];
+            absSum += std::fabs(sv);
+            absMin = std::min(absMin, std::fabs(sv));
             if (maskBit(qrMask[mask], idx % N, idx / N)) sv = -sv;
             byte = (byte << 1) | (sv > 0);
         }
         cw[k] = (uint8_t)(nb == 4 ? byte << 4 : byte);
     }
+    if (sym == 0 && absMin < 0.15f * absSum / (float)pos) return false;
     int r = rsDecode(cw, D + E, E, nullptr, 0, SYM[sym].margin);
     if (r < 0) return false;
     if (shortLast && (cw[D - 1] & 0x0F)) return false;  // the padding nibble cannot be set
@@ -751,14 +761,20 @@ bool decodeSoftMatrix(const float* soft, const VersionInfo& vi, int fmt5, Decode
     }
     out.corrected = corrected;
     out.eci = -1;
-    bool padOk = true;
-    if (!parseBitStream(data.data(), (int)data.size(), ver, out, padOk)) return false;
+    int padBytes = 0;
+    if (!parseBitStream(data.data(), (int)data.size(), ver, out, padBytes)) return false;
     // A block corrected right up to its capacity leaves at most one check
     // symbol to tell a wrong codeword from the right one (about one in a
     // million garbage words passes for the short blocks of versions 1-2, and
     // the scanner makes many attempts per image). Such a result must at least
     // carry valid padding.
-    if (minSpare < 2 && !padOk) return false;
+    if (minSpare < 2 && padBytes < 0) return false;
+    // ISO/IEC 18004 (table 9) reserves p check codewords of the shortest
+    // blocks against misdecoding. Going beyond that is accepted only when as
+    // many pad codewords vouch for the result instead.
+    const int p = ver == 1 ? (ecl == 0 ? 3 : (ecl == 1 ? 2 : 1))
+                           : ((ver == 2 && ecl == 0) ? 2 : ((ver == 3 && ecl == 0) ? 1 : 0));
+    if (minSpare < p && padBytes < p) return false;
     return true;
 }
 
