@@ -233,6 +233,8 @@ void findFinders(const uint8_t* bin, int w, int h, std::vector<Finder>& out) {
         edges.clear();
         edges.push_back(0);
         int x = 0;
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ && (defined(__GNUC__) || defined(__clang__))
+        // eight pixels at a time (byte k of the word is pixel x + k on little-endian targets)
         for (; x + 9 <= w; x += 8) {
             uint64_t a, b;
             memcpy(&a, row + x, 8);
@@ -244,6 +246,7 @@ void findFinders(const uint8_t* bin, int w, int h, std::vector<Finder>& out) {
                 d &= d - 1;
             }
         }
+#endif
         for (; x + 1 < w; x++)
             if (row[x] != row[x + 1]) edges.push_back(x + 1);
         edges.push_back(w);

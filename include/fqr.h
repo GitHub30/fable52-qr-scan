@@ -45,7 +45,11 @@ struct Result {
     int framesUsed = 1;  // >1 when decoded from fused frames
 };
 
-// Scan one grayscale image (row-major, 0 = black, 255 = white).
+// Scan one grayscale image (row-major, 0 = black, 255 = white). `stride` is the
+// distance between rows in bytes and must be >= width. Images smaller than
+// 21x21 pixels yield no result. scan() keeps no state and may be called from
+// several threads at once; a MultiFrameScanner object must not be shared
+// between threads without locking.
 std::vector<Result> scan(const uint8_t* gray, int width, int height, int stride,
                          const Options& opt = Options());
 
@@ -75,6 +79,9 @@ extern "C" {
 #endif
 
 // ---- C API ---------------------------------------------------------------
+// fqr_scan / fqr_mf_new / fqr_mf_feed return NULL if memory could not be
+// allocated. fqr_count(NULL) is 0; fqr_data returns NULL (length 0) and
+// fqr_info writes nothing for a NULL handle or an index outside 0..count-1.
 typedef struct fqr_results fqr_results;
 typedef struct fqr_multiframe fqr_multiframe;
 

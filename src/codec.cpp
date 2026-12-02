@@ -457,6 +457,9 @@ bool parseMicroStream(const uint8_t* data, int nbits, int m, Decoded& out) {
         if (m > 1) {
             if (br.left() < m - 1) break;
             mode = br.get(m - 1);
+            // M2: numeric / alphanumeric; M3, M4: + byte and Kanji. M4 has a
+            // 3-bit indicator of which only 0..3 are defined.
+            if (mode > 3) return false;
         }
         const int cb = (mode == 0 ? 3 : mode == 1 ? 2 : mode == 2 ? 2 : 1) + (m - 1);
         if (br.left() < cb) break;

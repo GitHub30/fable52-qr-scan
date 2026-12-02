@@ -23,6 +23,13 @@ static bool readPgm(const char* path, std::vector<uint8_t>& px, int& w, int& h) 
         ok = fscanf(f, "%d", dst[i]) == 1;
     }
     ok = ok && maxv == 255 && w > 0 && h > 0 && fgetc(f) != EOF;
+    if (ok) {  // the pixel data must really be there before memory is reserved for it
+        long pos = ftell(f);
+        ok = pos >= 0 && fseek(f, 0, SEEK_END) == 0;
+        long end = ok ? ftell(f) : -1;
+        ok = ok && end >= pos && (unsigned long long)w * (unsigned long long)h <= (unsigned long long)(end - pos) &&
+             fseek(f, pos, SEEK_SET) == 0;
+    }
     if (ok) {
         px.resize((size_t)w * h);
         ok = fread(px.data(), 1, px.size(), f) == px.size();
@@ -50,7 +57,8 @@ int main(int argc, char** argv) {
         double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / repeat;
         printf("%s: %zu symbol(s), %.3f ms\n", argv[i], res.size(), ms);
         for (const auto& r : res) {
-            printf("  v%d-%c mask %d%s: ", r.version, r.ecLevel, r.mask, r.mirrored ? " mirrored" : "");
+            printf("  %c%d-%c mask %d%s%s: ", r.micro ? 'M' : 'v', r.version, r.ecLevel, r.mask,
+                   r.mirrored ? " mirrored" : "", r.inverted ? " inverted" : "");
             fwrite(r.bytes.data(), 1, r.bytes.size(), stdout);
             printf("\n");
             found++;

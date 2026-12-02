@@ -19,7 +19,8 @@ add_library(fqr SHARED ${FQR_SOURCES})
 target_include_directories(fqr PUBLIC include)
 
 foreach(t fqr fqr_static)
-  target_compile_options(${t} PRIVATE -O3 -Wall -Wextra -fno-exceptions -fno-rtti)
+  # exceptions stay enabled: std::bad_alloc must unwind cleanly and is caught at the C API
+  target_compile_options(${t} PRIVATE -O3 -Wall -Wextra -fno-rtti)
 endforeach()
 find_package(Threads REQUIRED)
 target_link_libraries(fqr PRIVATE Threads::Threads)

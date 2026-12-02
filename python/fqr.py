@@ -49,15 +49,31 @@ class Result:
 
 
 def _gray(img):
-    a = np.ascontiguousarray(img)
-    if a.ndim == 3:
-        a = np.ascontiguousarray(a[..., :3].mean(axis=2).astype(np.uint8))
-    if a.dtype != np.uint8:
-        a = a.astype(np.uint8)
-    return a
+    """8-bit grey image for the scanner. Colour is averaged; bool, float and
+    wider integer types are scaled (not truncated) to 0..255."""
+    a = np.asarray(img)
+    if a.ndim == 3 and a.shape[2] in (1, 3, 4):
+        a = a[..., 0] if a.shape[2] == 1 else a[..., :3].mean(axis=2)
+    if a.ndim != 2:
+        raise ValueError("expected a (H, W) grey or (H, W, 3|4) colour image, got shape %r" % (a.shape,))
+    if a.dtype == np.bool_:
+        a = a.astype(np.uint8) * 255
+    elif a.dtype.kind == "f":
+        # floating point images are 0..1 by convention unless they clearly use 0..255
+        scale = 255.0 if a.size and float(np.nanmax(a)) <= 1.0 else 1.0
+        a = np.clip(np.nan_to_num(a * scale) + 0.5, 0, 255).astype(np.uint8)
+    elif a.dtype == np.uint16:
+        a = (a >> 8).astype(np.uint8)
+    elif a.dtype != np.uint8:
+        if a.dtype.kind not in "iu":
+            raise TypeError("unsupported image dtype %s" % a.dtype)
+        a = np.clip(a, 0, 255).astype(np.uint8)
+    return np.ascontiguousarray(a)
 
 
 def _collect(h):
+    if not h:
+        raise MemoryError("libfqr could not allocate memory for this scan")
     out = []
     try:
         for i in range(_lib.fqr_count(h)):

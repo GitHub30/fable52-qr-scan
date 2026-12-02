@@ -15,13 +15,20 @@ namespace {
 struct P2 { float x, y; };
 
 // ------------------------------------------------------------- image access
+// Bilinear sample at pixel-edge coordinates, clamped to the image. The cell
+// index is clamped as an integer (a float epsilon is too coarse above 32768
+// pixels and would let the 2x2 footprint leave the buffer); NaN maps to 0.
+// Requires an image of at least 2x2 pixels.
 inline float bil(const Img& im, float x, float y) {
     x -= 0.5f; y -= 0.5f;
-    if (x < 0) x = 0;
-    if (y < 0) y = 0;
-    if (x > im.w - 1.001f) x = im.w - 1.001f;
-    if (y > im.h - 1.001f) y = im.h - 1.001f;
+    if (!(x > 0)) x = 0;
+    if (!(y > 0)) y = 0;
+    const float mx = (float)(im.w - 1), my = (float)(im.h - 1);
+    if (x > mx) x = mx;
+    if (y > my) y = my;
     int ix = (int)x, iy = (int)y;
+    if (ix > im.w - 2) ix = im.w - 2;
+    if (iy > im.h - 2) iy = im.h - 2;
     float fx = x - ix, fy = y - iy;
     const uint8_t* p = im.d + (size_t)iy * im.stride + ix;
     const uint8_t* q = p + im.stride;
@@ -56,15 +63,15 @@ void upscale(const Img& s, int f, Buf& o) {
     std::vector<uint16_t> xw(o.w);
     for (int x = 0; x < o.w; x++) {
         float sx = (x + 0.5f) / f - 0.5f;
-        sx = std::min(std::max(sx, 0.0f), s.w - 1.001f);
-        xi[x] = (int)sx;
+        sx = std::min(std::max(sx, 0.0f), (float)(s.w - 1));
+        xi[x] = std::min((int)sx, s.w - 2);  // integer clamp: see bil()
         xw[x] = (uint16_t)((sx - xi[x]) * 256);
     }
     std::vector<uint16_t> row((size_t)o.w);
     for (int y = 0; y < o.h; y++) {
         float sy = (y + 0.5f) / f - 0.5f;
-        sy = std::min(std::max(sy, 0.0f), s.h - 1.001f);
-        int iy = (int)sy;
+        sy = std::min(std::max(sy, 0.0f), (float)(s.h - 1));
+        int iy = std::min((int)sy, s.h - 2);
         int wy = (int)((sy - iy) * 256);
         const uint8_t* a = s.d + (size_t)iy * s.stride;
         const uint8_t* b = a + s.stride;
@@ -398,34 +405,40 @@ const float* softFinder(float ms) {
 // Fit a local affine frame (centre + module axes) to one finder pattern by
 // maximising the correlation with the 9x9 finder template. Returns the score.
 // matched: tiny patterns are fitted with the blurred template (softFinder).
-float fitFinder(const Img& im, P2& c, P2& au, P2& av, bool patient = false, bool matched = true) {
-    static float tx[81], ty[81], tt[81], tw[81];
-    static bool init = false;
-    if (!init) {
-        int n = 0;
-        for (int dy = -4; dy <= 4; dy++)
-            for (int dx = -4; dx <= 4; dx++) {
-                int d = std::max(std::abs(dx), std::abs(dy));
-                tx[n] = (float)dx; ty[n] = (float)dy;
-                tt[n] = (d == 2 || d == 4) ? -1.0f : 1.0f;
-                tw[n] = d == 4 ? 0.5f : 1.0f;
-                n++;
-            }
-        init = true;
-    }
+// polishOnly: c/au/av hold a converged frame; only the border-tap polish runs.
+float fitFinder(const Img& im, P2& c, P2& au, P2& av, bool patient = false, bool matched = true,
+                bool polishOnly = false) {
+    // immutable template tables (function-local static: initialised once, thread-safe)
+    struct Tpl {
+        float tx[81], ty[81], tt[81], tw[81];
+        Tpl() {
+            int n = 0;
+            for (int dy = -4; dy <= 4; dy++)
+                for (int dx = -4; dx <= 4; dx++) {
+                    int d = std::max(std::abs(dx), std::abs(dy));
+                    tx[n] = (float)dx; ty[n] = (float)dy;
+                    tt[n] = (d == 2 || d == 4) ? -1.0f : 1.0f;
+                    tw[n] = d == 4 ? 0.5f : 1.0f;
+                    n++;
+                }
+        }
+    };
+    static const Tpl tpl;
+    const float *tx = tpl.tx, *ty = tpl.ty, *tt = tpl.tt, *tw = tpl.tw;
     float p[6] = {c.x, c.y, au.x, au.y, av.x, av.y};
     const float ms = 0.5f * (std::hypot(au.x, au.y) + std::hypot(av.x, av.y));
     // tiny patterns are scored against the template as the imaging blurs it
     const float* tv = (matched && ms < 1.8f) ? softFinder(ms) : tt;
     bool multi = false;
+    float tap = 0.25f;  // offset of the four taps inside a module
     auto score = [&]() {
         double sw = 0, sv = 0, svv = 0, st = 0, stt = 0, stv = 0;
         for (int i = 0; i < 81; i++) {
             float x = p[0] + tx[i] * p[2] + ty[i] * p[4], y = p[1] + tx[i] * p[3] + ty[i] * p[5];
             float v;
             if (multi) {
-                float ex = 0.25f * (p[2] + p[4]), ey = 0.25f * (p[3] + p[5]);
-                float fx = 0.25f * (p[2] - p[4]), fy = 0.25f * (p[3] - p[5]);
+                float ex = tap * (p[2] + p[4]), ey = tap * (p[3] + p[5]);
+                float fx = tap * (p[2] - p[4]), fy = tap * (p[3] - p[5]);
                 v = 0.25f * (bil(im, x + ex, y + ey) + bil(im, x - ex, y - ey) + bil(im, x + fx, y + fy) +
                              bil(im, x - fx, y - fy));
             } else {
@@ -440,8 +453,9 @@ float fitFinder(const Img& im, P2& c, P2& au, P2& av, bool patient = false, bool
         if (vv < 4.0) return 0.0f;
         return (float)((stv / sw - mv * mt) / std::sqrt(vv * vt));
     };
+    if (polishOnly) multi = ms >= 1.6f;
     float best = score();
-    if (!patient) {
+    if (!patient && !polishOnly) {
         // the run-length module size can be off (damage): also screen a
         // smaller and a larger start scale before giving up
         float bestScale = 1.0f;
@@ -455,7 +469,7 @@ float fitFinder(const Img& im, P2& c, P2& au, P2& av, bool patient = false, bool
         if (best < 0.1f) return best;  // nothing finder-like here
     }
     const float steps[4] = {0.5f, 0.25f, 0.12f, 0.06f};
-    for (int lv = 0; lv < 4; lv++) {
+    for (int lv = polishOnly ? 4 : 0; lv < 4; lv++) {
         if (lv == 2) {
             if (best < 0.3f && !patient) break;
             if (ms >= 1.6f) { multi = true; best = score(); }
@@ -476,6 +490,44 @@ float fitFinder(const Img& im, P2& c, P2& au, P2& av, bool patient = false, bool
             if (!improved) break;
         }
     }
+    // Polish (on request): on a sharp image the score above is flat while
+    // every tap stays inside its module, which leaves the frame free to rotate
+    // by a few degrees and to change scale by several percent. Taps close to
+    // the module borders remove that freedom, so that a single frame can be
+    // extrapolated over a whole symbol (pair and Micro QR hypotheses). Finder
+    // triples do not use it: they get their geometry from three centres, and
+    // on bent or shadowed symbols the locally exact frame extrapolates worse.
+    // The reported score stays the one of the standard taps.
+    if (polishOnly && multi && best >= 0.6f && ms >= 2.5f) {
+        float p0[6];
+        memcpy(p0, p, sizeof(p0));
+        const float best0 = best;
+        tap = 0.42f;
+        float bw = score();
+        for (float st : {0.06f, 0.03f})
+            for (int sweep = 0; sweep < 3; sweep++) {
+                bool improved = false;
+                for (int k = 0; k < 6; k++) {
+                    float step = st * ms * (k < 2 ? 1.0f : 0.25f);
+                    for (int sg = -1; sg <= 1; sg += 2) {
+                        float old = p[k];
+                        p[k] = old + sg * step;
+                        float sc = score();
+                        if (sc > bw + 1e-4f) { bw = sc; improved = true; break; }
+                        p[k] = old;
+                    }
+                }
+                if (!improved) break;
+            }
+        tap = 0.25f;
+        best = score();
+        // a damaged or shadowed pattern can pull the border taps away from
+        // the true frame: then keep the unpolished one
+        if (best < best0 - 0.01f || bw < 0.5f) {
+            memcpy(p, p0, sizeof(p0));
+            best = best0;
+        }
+    }
     c = P2{p[0], p[1]};
     au = P2{p[2], p[3]};
     av = P2{p[4], p[5]};
@@ -485,19 +537,21 @@ float fitFinder(const Img& im, P2& c, P2& au, P2& av, bool patient = false, bool
 // Quick finder check without any optimisation: best template correlation
 // over a few orientations and scales around the run-length estimate.
 float screenFinder(const Img& im, float cx, float cy, float ms, bool wide = false, float* bestScale = nullptr) {
-    static float tx[49], ty[49], tt[49];
-    static bool init = false;
-    if (!init) {
-        int n = 0;
-        for (int dy = -3; dy <= 3; dy++)
-            for (int dx = -3; dx <= 3; dx++) {
-                int d = std::max(std::abs(dx), std::abs(dy));
-                tx[n] = (float)dx; ty[n] = (float)dy;
-                tt[n] = d == 2 ? -1.0f : 1.0f;
-                n++;
-            }
-        init = true;
-    }
+    struct Tpl {
+        float tx[49], ty[49], tt[49];
+        Tpl() {
+            int n = 0;
+            for (int dy = -3; dy <= 3; dy++)
+                for (int dx = -3; dx <= 3; dx++) {
+                    int d = std::max(std::abs(dx), std::abs(dy));
+                    tx[n] = (float)dx; ty[n] = (float)dy;
+                    tt[n] = d == 2 ? -1.0f : 1.0f;
+                    n++;
+                }
+        }
+    };
+    static const Tpl tpl;
+    const float *tx = tpl.tx, *ty = tpl.ty, *tt = tpl.tt;
     float best = -1;
     for (int o = 0; o < 4; o++) {
         float ang = o * 0.3926991f;  // 22.5 degree steps cover the 90 degree symmetry
@@ -2639,9 +2693,11 @@ bool tryPair(Ctx& c, const std::vector<Finder>& fs, std::vector<FitEntry>& fits,
     TRACE(" pair (%.1f,%.1f)-(%.1f,%.1f) fit A %.2f\n", fs[ia].x, fs[ia].y, fs[ib].x, fs[ib].y, fa->score);
     if (fa->score < 0.6f) return false;
     FitEntry A = *fa;
+    fitFinder(c.im, A.c, A.au, A.av, false, true, true);  // exact frame: it is extrapolated below
     const FitEntry* fb = &finderFit(c, fs, fits, ib, A.au.x, A.au.y, false);
     if (fb->score < 0.6f) return false;
     FitEntry B = *fb;
+    fitFinder(c.im, B.c, B.au, B.av, false, true, true);
     dx = B.c.x - A.c.x; dy = B.c.y - A.c.y;
     // offset of B in A's frame, in modules
     float det = A.au.x * A.av.y - A.au.y * A.av.x;
@@ -3040,7 +3096,9 @@ void runMicro(Ctx& c, std::vector<Result>& results) {
         }
         if (covered) continue;
         Result r;
-        if (tryMicro(c, f, r)) {
+        FitEntry exact = f;  // the single frame is extrapolated over the whole symbol
+        fitFinder(c.im, exact.c, exact.au, exact.av, false, true, true);
+        if (tryMicro(c, exact, r)) {
             bool dup = false;
             for (const Result& o : results) dup |= sameSymbol(o, r);
             if (!dup) results.push_back(std::move(r));
@@ -3359,7 +3417,8 @@ bool runTiny(Ctx& c, std::vector<Result>& results, bool last = false) {
 void scanCore(const Img& im, const Options& opt, std::vector<Result>& results,
               std::vector<Collected>* collect, bool pass1Only) {
     results.clear();
-    if (!im.d || im.w < 21 || im.h < 21) return;
+    // also rejects negative sizes and rows that overlap (stride < width)
+    if (!im.d || im.w < 21 || im.h < 21 || im.stride < im.w) return;
     Ctx c;
     c.im = im;
     c.opt = opt;
@@ -3615,22 +3674,33 @@ std::vector<Result> MultiFrameScanner::feed(const uint8_t* gray, int width, int 
 struct fqr_results { std::vector<fqr::Result> r; };
 struct fqr_multiframe { fqr::MultiFrameScanner* s; };
 
+// Nothing may propagate out of the C functions: an allocation failure is
+// reported as a NULL result.
 extern "C" {
 fqr_results* fqr_scan(const uint8_t* gray, int width, int height, int stride, int effort, int multi) {
-    fqr::Options o;
-    o.effort = effort;
-    o.multi = (multi & 1) != 0;
-    o.tryInvert = (multi & 2) == 0;
-    o.micro = (multi & 4) == 0;
-    return new fqr_results{fqr::scan(gray, width, height, stride, o)};
+    try {
+        fqr::Options o;
+        o.effort = effort;
+        o.multi = (multi & 1) != 0;
+        o.tryInvert = (multi & 2) == 0;
+        o.micro = (multi & 4) == 0;
+        return new fqr_results{fqr::scan(gray, width, height, stride, o)};
+    } catch (...) {
+        return nullptr;
+    }
 }
 int fqr_count(const fqr_results* r) { return r ? (int)r->r.size() : 0; }
 const uint8_t* fqr_data(const fqr_results* r, int index, int* length) {
+    if (!r || index < 0 || (size_t)index >= r->r.size()) {
+        if (length) *length = 0;
+        return nullptr;
+    }
     const std::string& s = r->r[index].bytes;
     if (length) *length = (int)s.size();
     return (const uint8_t*)s.data();
 }
 void fqr_info(const fqr_results* r, int index, int info[8], float corners[8]) {
+    if (!r || index < 0 || (size_t)index >= r->r.size()) return;
     const fqr::Result& x = r->r[index];
     if (info) {
         info[0] = x.version; info[1] = x.ecLevel; info[2] = x.mask;
@@ -3641,17 +3711,31 @@ void fqr_info(const fqr_results* r, int index, int info[8], float corners[8]) {
 }
 void fqr_free(fqr_results* r) { delete r; }
 fqr_multiframe* fqr_mf_new(int effort, int multi) {
-    fqr::Options o;
-    o.effort = effort;
-    o.multi = (multi & 1) != 0;
-    o.tryInvert = (multi & 2) == 0;
-    o.micro = (multi & 4) == 0;
-    return new fqr_multiframe{new fqr::MultiFrameScanner(o)};
+    try {
+        fqr::Options o;
+        o.effort = effort;
+        o.multi = (multi & 1) != 0;
+        o.tryInvert = (multi & 2) == 0;
+        o.micro = (multi & 4) == 0;
+        std::unique_ptr<fqr::MultiFrameScanner> s(new fqr::MultiFrameScanner(o));
+        fqr_multiframe* mf = new fqr_multiframe{s.get()};
+        s.release();
+        return mf;
+    } catch (...) {
+        return nullptr;
+    }
 }
 fqr_results* fqr_mf_feed(fqr_multiframe* mf, const uint8_t* gray, int width, int height, int stride) {
-    return new fqr_results{mf->s->feed(gray, width, height, stride)};
+    if (!mf) return nullptr;
+    try {
+        return new fqr_results{mf->s->feed(gray, width, height, stride)};
+    } catch (...) {
+        return nullptr;
+    }
 }
-void fqr_mf_reset(fqr_multiframe* mf) { mf->s->reset(); }
+void fqr_mf_reset(fqr_multiframe* mf) {
+    if (mf) mf->s->reset();
+}
 void fqr_mf_free(fqr_multiframe* mf) {
     if (mf) { delete mf->s; delete mf; }
 }
