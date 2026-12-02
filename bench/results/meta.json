@@ -1,5 +1,5 @@
 {
- "commit": "6cf7e05daf3ac39f2573c919be7daa84ba04f728",
+ "commit": "21fb4231dff9eb92f83b466d4a29882ab220f0f5",
  "date": "2026-12-02",
  "cpu": "Intel Xeon 2.3 GHz cloud VM, 4 vCPU",
  "versions": "GCC 13.3, zxing-cpp 3.2.0, OpenCV 4.11.0, libzbar 0.23.93, qrscan 0e7d987, neonqr 89c71a0 (-march=native)"
